@@ -5662,7 +5662,7 @@ class AppUI:
             elif state.get("error"):
                 self.home_status_var.set("未就绪：%s" % state.get("error"))
             else:
-                self.home_status_var.set("等待游戏进入主界面…")
+                self.home_status_var.set("等待游戏进入主界面…（若停在登录页，请在游戏窗口点「立即登录」）")
         except Exception:  # noqa: BLE001
             pass
         if gap:

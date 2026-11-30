@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -206,6 +207,51 @@ def _cleanup_profile_processes(image_name: str, profile: str) -> None:
             )
         except Exception:  # noqa: BLE001
             pass
+
+
+def _cleanup_stale_game_windows() -> None:
+    """关助手但没关游戏窗时，旧游戏窗会占着 9229/用户目录；新窗口启动前先清掉。"""
+    if sys.platform != "win32":
+        return
+    me = os.getpid()
+    try:
+        raw = subprocess.check_output(
+            ["wmic", "process", "get", "ProcessId,CommandLine", "/format:csv"],
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+        )
+        text = raw.decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return
+    for line in text.splitlines():
+        if "app.game_window" not in line and "--game-window" not in line:
+            continue
+        parts = [part.strip() for part in line.split(",")]
+        pid = parts[-1] if parts else ""
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", pid, "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _wait_port_free(port: int, timeout: float = 4.0) -> bool:
+    """等旧 WebView2 把调试端口释放，避免新窗口连到旧页面/起不来。"""
+    deadline = time.time() + max(0.5, float(timeout))
+    while time.time() < deadline:
+        try:
+            sock = socket.create_connection(("127.0.0.1", int(port)), timeout=0.2)
+            sock.close()
+        except OSError:
+            return True
+        time.sleep(0.15)
+    return False
 
 
 def _game_icon_path() -> str:
@@ -445,7 +491,11 @@ def _run_window(
     width = max(280, int(width))
     height = max(400, int(height))
     storage = str(webview_storage_dir())
+    # 先杀掉上次残留的游戏窗（只关助手、不关游戏窗时常见），
+    # 再清 WebView2 子进程并等 9229 释放，避免新窗口卡在旧页面/端口冲突。
+    _cleanup_stale_game_windows()
     _cleanup_profile_processes("msedgewebview2.exe", storage)
+    _wait_port_free(port, 4.0)
 
     window = webview.create_window(
         f"{GAME_WINDOW_TITLE} [{width}x{height}]",
