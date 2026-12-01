@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 206
+RUNTIME_VERSION = 207
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 206
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 206;
+  const VERSION = 207;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -1304,10 +1304,11 @@ RUNTIME_JS = r"""
         state.map.entering = false;
         state.map.pendingKind = '';
         state.map.reloadFails = (state.map.reloadFails || 0) + 1;
-        const waitMs = Math.min(120000, 20000 * state.map.reloadFails);
+        const waitMs = Math.min(30000, 10000 * state.map.reloadFails);
         state.map.bossAt = now() + waitMs;
         state.map.mobAt = now() + waitMs;
-        runMapReport('重进地图没生效（游戏拒绝切图），' + Math.round(waitMs / 1000) + ' 秒后重试');
+        runMapReport('重进地图没生效（游戏拒绝切图），' + Math.round(waitMs / 1000)
+          + ' 秒后自动重试；如一直失败可点「清除卡图」');
         return '';
       }
       state.map.reloadFails = 0;
@@ -1457,17 +1458,18 @@ RUNTIME_JS = r"""
       const gold = state.map.bossGold ? '；今日 BOSS 金币 ' + state.map.bossGold : '';
       const kills = '（今日小怪 ' + state.map.kills.mob + ' / BOSS ' + state.map.kills.boss + '）';
       const blocked = state.map.enterBlocked ? '；这张地图不支持自动重进（进副本后自动恢复）' : '';
+      const retry = state.map.reloadFails ? '（上次被拒，可点「清除卡图」）' : '';
       if (!state.mob.reason || state.mob.reason.indexOf('失败') < 0) {
         state.mob.reason = mobOn
           ? (state.map.mobAt
-            ? '小怪已死亡，' + Math.max(0, Math.ceil((state.map.mobAt - now()) / 1000)) + ' 秒后重进地图'
+            ? '小怪已死亡，' + Math.max(0, Math.ceil((state.map.mobAt - now()) / 1000)) + ' 秒后重进地图' + retry
             : '监控中：小怪死亡后 ' + state.mob.seconds + ' 秒重进地图' + kills + blocked)
           : '已关闭';
       }
       if (!state.boss.reason || state.boss.reason.indexOf('失败') < 0) {
         state.boss.reason = bossOn
           ? (state.map.bossAt
-            ? 'BOSS 已死亡，' + Math.max(0, Math.ceil((state.map.bossAt - now()) / 1000)) + ' 秒后重进地图' + gold
+            ? 'BOSS 已死亡，' + Math.max(0, Math.ceil((state.map.bossAt - now()) / 1000)) + ' 秒后重进地图' + gold + retry
             : '监控中：BOSS 死亡后 ' + state.boss.seconds + ' 秒重进地图' + gold + blocked)
           : '已关闭';
       }
