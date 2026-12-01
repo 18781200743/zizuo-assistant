@@ -48,7 +48,6 @@ from .instruction_library import (
     load_sync_presets,
     script_title,
 )
-from .license import is_super_key, is_valid_key, make_super_key
 from .instruction_runner import InstructionRunner
 from .commands_store import SLOT_COUNT, load_slots, save_slots, set_slot, slot_label
 from .command_recorder import CommandRecorder
@@ -615,7 +614,6 @@ class AppUI:
         self._page_commands = ttk.Frame(self._content, padding=4)
         self._page_play = ttk.Frame(self._content, padding=4)
         self._page_home = tk.Frame(self._content, bg="#f3f5f9")
-        self._page_license = tk.Frame(self._content, bg="#f5f6fa")
         self._scroll_canvases: Dict[str, tk.Canvas] = {}
         # 存档脚本功能暂时隐藏（后续重写），页面仍构建但默认不显示
         self._build_gacha_tab(self._make_scroll(self._page_gacha, "gacha", fit_width=True))
@@ -628,7 +626,6 @@ class AppUI:
         self._build_commands_tab(self._page_commands)
         self._build_play_tab(self._page_play)
         self._build_home_tab(self._page_home)
-        self._build_license_tab(self._page_license)
         self.root.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
         self._switch_mode("home")
 
@@ -659,7 +656,6 @@ class AppUI:
             "assist": self._page_assist,
             "commands": self._page_commands,
             "play": self._page_play,
-            "license": self._page_license,
         }
         buttons = {
             "home": self._mode_btn_home,
@@ -1414,27 +1410,6 @@ class AppUI:
         c.tag_bind("home_sponsor", "<Enter>", lambda _e: c.configure(cursor="hand2"))
         c.tag_bind("home_sponsor", "<Leave>", lambda _e: c.configure(cursor=""))
 
-        # ---------- 密钥 ----------
-        kx0, ky0, kx1, ky1 = sx(591), sy(108), sx(747), sy(195)
-        unlocked = False
-        try:
-            unlocked = self._license_ok()
-        except Exception:  # noqa: BLE001
-            unlocked = False
-        c.create_polygon(
-            self._round_points(kx0, ky0, kx1, ky1, sx(14)),
-            fill="#ffffff", outline="#e6ecf7", tags=("home_license",),
-        )
-        c.create_text(
-            (kx0 + kx1) / 2, (ky0 + ky1) / 2,
-            text=("已解锁" if unlocked else "输入密钥"),
-            fill=("#0f9d58" if unlocked else "#1c4f9c"),
-            font=(ui_font, 10, "bold"), tags=("home_license",),
-        )
-        c.tag_bind("home_license", "<Button-1>", lambda _e: self._license_click())
-        c.tag_bind("home_license", "<Enter>", lambda _e: c.configure(cursor="hand2"))
-        c.tag_bind("home_license", "<Leave>", lambda _e: c.configure(cursor=""))
-
         # ---------- 辅助工具（发光六边形） ----------
         hx0, hx1 = sx(150), sx(1000)
         hy0, hy1 = sy(1145), sy(1345)
@@ -2144,329 +2119,14 @@ class AppUI:
             "blink": blink,
         }
 
-    # ---------------- 密钥 ----------------
-    PROTECTED_TOOLS = {"map": "地图 / 红包", "red": "地图 / 红包",
-                       "revive": "复活 / 闪现", "blink": "复活 / 闪现"}
-    PROTECTED_PLAY = {"plank": "跳一跳", "guild": "公会情报"}
     # 测试完成前先从「功能玩法」隐藏，代码保留；清空这个集合即可恢复
     HIDDEN_PLAY = {"talisman", "rogue"}
-
-    def _game_role_id(self) -> str:
-        """从游戏里读当前角色 ID（旧名 GZZR，按当前 build 映射自动切换）。
-
-        这个函数会在点受保护功能时同步执行，所以读到一次后就永久缓存：
-        只有「重新连接」时才清空重读，避免每次点击都走一遍 CDP + System 扫描。
-        """
-        now = time.time()
-        cached = getattr(self, "_role_id_cache", "")
-        if cached:
-            return cached
-        if now - getattr(self, "_role_id_miss_at", 0.0) < 5:
-            return ""
-        holders: List[str] = ["HBJS"]
-        id_fields: List[str] = ["GZZR"]
-        try:
-            for build in (load_mapping().get("builds") or {}).values():
-                holder = ((build.get("gacha") or {}).get("hero") or {}).get("model")
-                fields = (build.get("redPacket") or {}).get("fields") or {}
-                field = fields.get("selfId") or fields.get("claimPlayer")
-                if holder and holder not in holders:
-                    holders.append(holder)
-                if field and field not in id_fields:
-                    id_fields.append(field)
-        except Exception:  # noqa: BLE001
-            pass
-        id_fields.append("XRFZ")
-        try:
-            raw = self._plank_eval(
-                "(function(){try{"
-                "var holders=%s,fields=%s;"
-                "for(var hi=0;hi<holders.length;hi++){"
-                "var holder=holders[hi];"
-                "for (const p of window.System.entries()) {"
-                "var e=p[1]; if(!e||typeof e!=='object') continue;"
-                "var m=e[holder]||e; if(!m||typeof m!=='object') continue;"
-                "for(var fi=0;fi<fields.length;fi++){var v=m[fields[fi]];"
-                "if(v)return String(v);}"
-                "}"
-                "}"
-                "var rid = window.localStorage.getItem('RoleID') || window.localStorage.getItem('roleId');"
-                "if (rid) return String(rid);"
-                "return String(window.localStorage.getItem('OpenID')||'');"
-                "}catch(e){return ''}})()"
-                % (json.dumps(holders), json.dumps(id_fields))
-            )
-            value = str(raw or "").strip()
-        except Exception:  # noqa: BLE001
-            value = ""
-        if value:
-            self._role_id_cache = value
-            self._role_id_cache_at = now
-        else:
-            # 登录页/加载中读不到时短期缓存，避免连点反复扫描
-            self._role_id_miss_at = now
-        return value
-
-    def _license_ok(self) -> bool:
-        try:
-            lic = self.config.get("license") or {}
-            if not isinstance(lic, dict) or not lic.get("unlocked"):
-                return False
-            if is_super_key(str(lic.get("super_key") or "")) or is_super_key(
-                str(lic.get("key") or "")
-            ):
-                return True
-            # 已经解锁的普通密钥先用本地保存的角色 ID 验证，避免每次点分类
-            # 都同步去游戏里读角色（UI 线程会卡一下）。
-            saved_key = str(lic.get("key") or "").strip()
-            saved_id = str(lic.get("game_id") or "").strip()
-            if saved_key and saved_id and is_valid_key(saved_key, saved_id):
-                return True
-            keys = lic.get("keys")
-            if not isinstance(keys, dict):
-                keys = {}
-            try:
-                current = str(self._game_role_id() or "").strip()
-            except Exception:  # noqa: BLE001
-                current = ""
-            game_id = current or str(lic.get("game_id") or "").strip()
-            if not game_id:
-                return False
-            key = str(keys.get(game_id) or "").strip()
-            if not key and str(lic.get("game_id") or "").strip() == game_id:
-                key = str(lic.get("key") or "").strip()
-            if not key:
-                return False
-            return is_valid_key(key, game_id)
-        except Exception:  # noqa: BLE001
-            return False
-
-    def _build_license_tab(self, parent: tk.Frame) -> None:
-        """密钥页：直接替换首页显示，不再弹新窗口。"""
-        parent.configure(bg="#f5f6fa")
-
-        top = tk.Frame(parent, bg="#f5f6fa")
-        top.pack(fill=tk.X, padx=16, pady=(12, 0))
-        tk.Button(
-            top, text="← 返回", relief=tk.FLAT, bd=0, padx=12, pady=4,
-            bg="#e8eef9", fg="#1c4f9c", activebackground="#dbe6f7",
-            font=("Microsoft YaHei UI", 10, "bold"), command=self._license_back,
-        ).pack(side=tk.LEFT)
-        tk.Label(
-            top, text="密钥", bg="#f5f6fa", fg="#1f2937",
-            font=("Microsoft YaHei UI", 12, "bold"),
-        ).pack(side=tk.LEFT, padx=14)
-
-        card = tk.Frame(
-            parent, bg="#ffffff", highlightthickness=1, highlightbackground="#e2e8f4"
-        )
-        card.pack(pady=18)
-
-        # 购买二维码
-        photo = None
-        try:
-            from PIL import Image, ImageTk
-
-            qr_path = os.path.join(self.ASSET_DIR, "pay_qr.png")
-            if os.path.exists(qr_path):
-                im = Image.open(qr_path).convert("RGB")
-                im.thumbnail((190, 210), Image.LANCZOS)
-                photo = ImageTk.PhotoImage(im)
-        except Exception:  # noqa: BLE001
-            photo = None
-        if photo is not None:
-            qr = tk.Label(card, image=photo, bg="#ffffff", bd=0)
-            qr.image = photo  # type: ignore[attr-defined]  # 防止被回收
-            qr.pack(padx=22, pady=(18, 10))
-        else:
-            tk.Frame(card, bg="#ffffff", height=12).pack()
-
-        tk.Label(
-            card, text="先进入游戏再获取ID\n一个ID一个账户",
-            bg="#ffffff", fg="#8a94a6", justify="center",
-            font=("Microsoft YaHei UI", 9),
-        ).pack(pady=(0, 10))
-
-        self._license_id_var = tk.StringVar()
-        self._license_key_var = tk.StringVar()
-        self._license_status_var = tk.StringVar()
-
-        row1 = tk.Frame(card, bg="#ffffff")
-        row1.pack(fill=tk.X, padx=22)
-        tk.Label(
-            row1, text="游戏ID：", bg="#ffffff", fg="#333333",
-            font=("Microsoft YaHei UI", 10),
-        ).pack(side=tk.LEFT)
-        tk.Entry(
-            row1, textvariable=self._license_id_var, state="readonly", width=22,
-            readonlybackground="#f7f9fd", fg="#1a4d8f", font=("Consolas", 10),
-            relief=tk.SOLID, bd=1,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        tk.Button(
-            row1, text="复制", width=6, relief=tk.FLAT, bd=0,
-            bg="#eef2ff", fg="#1e3a8a", activebackground="#dbeafe",
-            font=("Microsoft YaHei UI", 9), command=self._license_copy_id,
-        ).pack(side=tk.LEFT)
-
-        row2 = tk.Frame(card, bg="#ffffff")
-        row2.pack(fill=tk.X, padx=22, pady=(10, 0))
-        tk.Label(
-            row2, text="密钥：", bg="#ffffff", fg="#333333",
-            font=("Microsoft YaHei UI", 10),
-        ).pack(side=tk.LEFT)
-        self._license_key_entry = tk.Entry(
-            row2, textvariable=self._license_key_var, width=24,
-            font=("Consolas", 10), relief=tk.SOLID, bd=1,
-        )
-        self._license_key_entry.pack(side=tk.LEFT)
-        self._license_key_entry.bind("<Return>", lambda _e: self._license_submit())
-
-        tk.Label(
-            card, textvariable=self._license_status_var, bg="#ffffff",
-            fg="#0f9d58", font=("Microsoft YaHei UI", 9),
-        ).pack(pady=(8, 0))
-
-        btns = tk.Frame(card, bg="#ffffff")
-        btns.pack(pady=(10, 16))
-        ttk.Button(
-            btns, text="确认", width=12, style="Accent.TButton",
-            command=self._license_submit,
-        ).pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Button(
-            btns, text="取消", width=12, command=self._license_back,
-        ).pack(side=tk.LEFT)
-
-    def _open_license_page(self) -> None:
-        game_id = ""
-        try:
-            game_id = str(self._game_role_id() or "").strip()
-        except Exception:  # noqa: BLE001
-            game_id = ""
-        self._license_id_var.set(game_id)
-        self._license_key_var.set("")
-        status = ""
-        try:
-            lic = self.config.get("license") or {}
-            if is_super_key(str(lic.get("super_key") or "")) or is_super_key(
-                str(lic.get("key") or "")
-            ):
-                status = "已解锁（超级密钥）"
-            elif self._license_ok():
-                status = "此账号已绑定"
-            elif game_id:
-                status = "此账号未绑定"
-            else:
-                status = "请先进入游戏"
-        except Exception:  # noqa: BLE001
-            status = ""
-        self._license_status_var.set(status)
-        self._switch_mode("license")
-        self.root.after(80, self._license_focus)
-
-    def _license_focus(self) -> None:
-        try:
-            self._license_key_entry.focus_set()
-        except tk.TclError:
-            pass
-
-    def _license_copy_id(self) -> None:
-        try:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(self._license_id_var.get())
-            self._license_status_var.set("游戏ID已复制")
-        except tk.TclError:
-            pass
-
-    def _license_back(self) -> None:
-        self._license_pending = None
-        self._switch_mode(getattr(self, "_license_return_mode", "home") or "home")
-
-    def _license_submit(self) -> None:
-        key = self._license_key_var.get().strip()
-        if not key:
-            self._license_status_var.set("请输入密钥")
-            return
-        try:
-            game_id = str(self._game_role_id() or "")
-        except Exception:  # noqa: BLE001
-            game_id = ""
-        if not is_valid_key(key, game_id):
-            self._license_status_var.set("密钥无效")
-            return
-        try:
-            lic = self.config.get("license")
-            if not isinstance(lic, dict):
-                lic = {}
-            keys = lic.get("keys")
-            if not isinstance(keys, dict):
-                keys = {}
-            # 旧版单密钥迁移到多密钥表
-            old_id = str(lic.get("game_id") or "").strip()
-            old_key = str(lic.get("key") or "").strip()
-            if old_id and old_key and not is_super_key(old_key):
-                keys.setdefault(old_id, old_key)
-            super_key = str(lic.get("super_key") or "").strip()
-            if is_super_key(key):
-                super_key = key
-            else:
-                keys[game_id] = key
-            self.config["license"] = {
-                "unlocked": True,
-                "key": key,
-                "game_id": "" if is_super_key(key) else game_id,
-                "super_key": super_key,
-                "keys": keys,
-            }
-            save_config(self.config)
-        except Exception:  # noqa: BLE001
-            pass
-        self._license_status_var.set(
-            "已解锁（超级密钥）" if is_super_key(key) else "已绑定此账号"
-        )
-        pending = getattr(self, "_license_pending", None)
-        self._license_pending = None
-        retry = pending[1] if pending else None
-        self.root.after(350, lambda: self._after_license(retry))
-
-    def _after_license(self, retry=None) -> None:
-        self._switch_mode(getattr(self, "_license_return_mode", "home") or "home")
-        if callable(retry):
-            try:
-                retry()
-            except Exception:  # noqa: BLE001
-                pass
-
-    def _license_click(self) -> None:
-        """首页「密钥」按钮：进入密钥页（替换首页）。"""
-        self._license_pending = None
-        self._license_return_mode = "home"
-        self._open_license_page()
-
-    def _ask_license(self, name: str, retry=None) -> bool:
-        if self._license_ok():
-            return True
-        mode = ""
-        try:
-            mode = str(self.mode_var.get())
-        except Exception:  # noqa: BLE001
-            mode = ""
-        self._license_return_mode = (
-            mode if mode in ("home", "play", "assist", "gacha", "commands") else "home"
-        )
-        self._license_pending = (name, retry)
-        self._open_license_page()
-        return False
 
     def _show_tool(self, key: str) -> None:
         """点分类：只显示这一个功能；再点一次收起。"""
         if key == "gacha":
             self._switch_mode(key)
             return
-        if key in self.PROTECTED_TOOLS:
-            if not self._ask_license(
-                self.PROTECTED_TOOLS[key], retry=lambda: self._show_tool(key)
-            ):
-                return
         sections = getattr(self, "_tool_sections", {}) or {}
         for widget in sections.values():
             try:
@@ -2474,10 +2134,7 @@ class AppUI:
             except Exception:  # noqa: BLE001
                 pass
         if key == "all":
-            locked = not self._license_ok()
-            for name, widget in sections.items():
-                if locked and name in ("map", "red", "revive", "blink"):
-                    continue
+            for widget in sections.values():
                 widget.pack(fill=tk.X, pady=(0, 8))
             self._tool_current = "all"
             return
@@ -3001,10 +2658,6 @@ class AppUI:
 
     def _play_select(self, key: str) -> None:
         """点功能按钮：只显示选中功能的下面内容，并高亮按钮。"""
-        if key in self.PROTECTED_PLAY and not self._ask_license(
-            self.PROTECTED_PLAY[key], retry=lambda: self._play_select(key)
-        ):
-            return
         panel = self._play_panels.get(key)
         if panel is None:
             return
