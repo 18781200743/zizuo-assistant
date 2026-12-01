@@ -2160,7 +2160,7 @@ class AppUI:
         now = time.time()
         cached = getattr(self, "_role_id_cache", "")
         cached_at = getattr(self, "_role_id_cache_at", 0.0)
-        if cached and now - cached_at < 60:
+        if cached and now - cached_at < 3600:
             return cached
         if not cached and now - getattr(self, "_role_id_miss_at", 0.0) < 5:
             return ""
@@ -4401,6 +4401,8 @@ class AppUI:
     def reconnect_assist(self) -> None:
         self._read_assist_into_config()
         self.assist.set_names(self._assist_names())
+        self._role_id_cache = ""
+        self._role_id_cache_at = 0.0
         self.assist.reconnect()
         self.append_log("已重新连接游戏窗口：正在重新注入运行时…")
 
@@ -5345,11 +5347,11 @@ class AppUI:
         """清除卡住的切图标记：传送/回城点了没反应时用。"""
         if not self.assist.running:
             self.start_assist()
-        result = self.assist.clear_stuck()
-        self._revive_flash("清除成功")
-        message = str((result or {}).get("message") or "已尝试清除")
+        # 排队发给后台线程，避免点击时 UI 同步等游戏返回
+        self.assist.set_feature("clearStuck", 1)
+        self._revive_flash("已发送")
         try:
-            self.append_log("已发送：" + message)
+            self.append_log("已发送：清除卡图")
         except Exception:  # noqa: BLE001
             pass
 
@@ -5839,14 +5841,25 @@ class AppUI:
         self._log_queue.put(str(msg))
 
     def _drain_logs(self) -> None:
+        rows = []
         try:
             while True:
-                msg = self._log_queue.get_nowait()
-                if self.log is not None:
-                    self.log.insert(tk.END, msg + "\n")
-                    self.log.see(tk.END)
+                rows.append(self._log_queue.get_nowait())
         except queue.Empty:
+            pass
+        if self.log is None:
             return
+        for msg in rows:
+            self.log.insert(tk.END, msg + "\n")
+        if rows:
+            # 长时间挂机日志会很长，Tk Text 越满 see() 越慢；只留最近 1500 行
+            try:
+                lines = int(self.log.index("end-1c").split(".")[0])
+                if lines > 1500:
+                    self.log.delete("1.0", "%d.0" % (lines - 1500))
+            except tk.TclError:
+                pass
+            self.log.see(tk.END)
 
     def _on_preset(self, _event=None) -> None:
         name = self.preset_var.get()
