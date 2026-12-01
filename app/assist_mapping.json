@@ -1544,7 +1544,7 @@
         "英雄品级从 yx_fuwu.yx_muluMoxing.yx_mulu[英雄编号].yx_pinzhi 读，红色=6。"
       ],
       "gacha": {
-        "holderModule": "chunks:///_virtual/OHSA.ts",
+        "holderModule": "chunks:///_virtual/AQDN.ts",
         "holder": "ZBHL",
         "service": "SLEY",
         "draw": "IASI",
@@ -1595,7 +1595,7 @@
           "model": "NKGL",
           "list": "VZJZ",
           "quality": "VVJG",
-          "i18nModule": "chunks:///_virtual/JPIX.ts",
+          "i18nModule": "chunks:///_virtual/PUTE.ts",
           "i18nExport": "KYQL",
           "namePrefix": "hero_name_",
           "fragmentItemBase": 700000
@@ -1744,7 +1744,7 @@
         "abandon": "HNWF",
         "abandonButton": "PWKC",
         "revive": "GNNG",
-        "holderModule": "chunks:///_virtual/OHSA.ts",
+        "holderModule": "chunks:///_virtual/AQDN.ts",
         "holder": "ZBHL",
         "heroService": "UGMN",
         "campTeleport": {

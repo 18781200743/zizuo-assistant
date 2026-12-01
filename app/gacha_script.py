@@ -13,12 +13,14 @@
 from __future__ import annotations
 
 # 运行时代码版本：改本文件行为时 +1
-GACHA_VERSION = 15
+GACHA_VERSION = 16
 
 GACHA_JS = r"""
 (() => {
   const VERSION = %(version)d;
-  if (window.__zzGacha && window.__zzGacha.version === VERSION) return;
+  const STAMP = window.__zzGachaStamp || '';
+  if (window.__zzGacha && window.__zzGacha.version === VERSION
+      && window.__zzGacha.stamp === STAMP) return;
   const MAPPING = window.__zzGachaMapping || { builds: {} };
   const now = () => Date.now();
   const msgOf = e => (e && e.message) || String(e);
@@ -611,6 +613,7 @@ GACHA_JS = r"""
 
   window.__zzGacha = {
     version: VERSION,
+    stamp: STAMP,
     snapshot,
     heroes,
     pool,
