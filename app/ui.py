@@ -2217,6 +2217,12 @@ class AppUI:
                 str(lic.get("key") or "")
             ):
                 return True
+            # 已经解锁的普通密钥先用本地保存的角色 ID 验证，避免每次点分类
+            # 都同步去游戏里读角色（UI 线程会卡一下）。
+            saved_key = str(lic.get("key") or "").strip()
+            saved_id = str(lic.get("game_id") or "").strip()
+            if saved_key and saved_id and is_valid_key(saved_key, saved_id):
+                return True
             keys = lic.get("keys")
             if not isinstance(keys, dict):
                 keys = {}
