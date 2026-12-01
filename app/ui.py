@@ -2154,15 +2154,14 @@ class AppUI:
     def _game_role_id(self) -> str:
         """从游戏里读当前角色 ID（旧名 GZZR，按当前 build 映射自动切换）。
 
-        这个函数会在点受保护功能时同步执行，所以结果缓存 60 秒：
-        角色 ID 不会在短时间内变，避免每次点击都走一遍 CDP + System 扫描。
+        这个函数会在点受保护功能时同步执行，所以读到一次后就永久缓存：
+        只有「重新连接」时才清空重读，避免每次点击都走一遍 CDP + System 扫描。
         """
         now = time.time()
         cached = getattr(self, "_role_id_cache", "")
-        cached_at = getattr(self, "_role_id_cache_at", 0.0)
-        if cached and now - cached_at < 3600:
+        if cached:
             return cached
-        if not cached and now - getattr(self, "_role_id_miss_at", 0.0) < 5:
+        if now - getattr(self, "_role_id_miss_at", 0.0) < 5:
             return ""
         holders: List[str] = ["HBJS"]
         id_fields: List[str] = ["GZZR"]
