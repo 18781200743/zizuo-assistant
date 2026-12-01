@@ -22,14 +22,6 @@
   var runnerCallbacks = [];
   var revivePendingUntil = 0;
   var reviveFlashTimer = null;
-  var guildTimer = null;
-  var arenaTimer = null;
-  var guildRows = [];
-  var guildExportFile = null;
-  var guildTeamsCache = {};
-  var mazeTimer = null;
-  var mazeLastStamp = "";
-  var mazeLast = null;
   var clickTpOn = false;
   var rpcSeq = 0;
 
@@ -88,9 +80,6 @@
       var el = $(p);
       if (el) el.classList.toggle("active", p === id);
     });
-    if (window.ZZLicense && window.ZZLicense.refreshHome) {
-      try { window.ZZLicense.refreshHome(); } catch (e) { /* ignore */ }
-    }
   }
 
   function evalGame(code) {
@@ -104,11 +93,7 @@
   }
 
   function needLicense(name, next) {
-    if (window.ZZLicense && window.ZZLicense.ensure) {
-      window.ZZLicense.ensure(name, next);
-      return;
-    }
-    next();
+    if (typeof next === "function") next();
   }
 
   function unquote(s) {
@@ -1231,14 +1216,6 @@
         out.value = JSON.stringify(a.snapshot());
       } else if (action === "clickTeleport") {
         out.value = JSON.stringify(a.clickTeleport(!!p.on));
-      } else if (action === "guildStart") {
-        out.value = JSON.stringify(a.guildIntelStart(Number(p.camp) || 0));
-      } else if (action === "guildState") {
-        out.value = JSON.stringify(a.guildIntelState());
-      } else if (action === "guildTeamsStart") {
-        out.value = JSON.stringify(a.guildTeamsStart(Number(p.camp) || 0, Number(p.spot) || 0));
-      } else if (action === "guildTeamsState") {
-        out.value = JSON.stringify(a.guildTeamsState());
       } else if (action === "plankStart") {
         out.value = JSON.stringify(a.autoJumpStart({}));
       } else if (action === "plankState") {
@@ -1246,15 +1223,6 @@
       } else if (action === "plankStop") {
         if (a.autoJumpStop) a.autoJumpStop();
         out.value = JSON.stringify({ ok: true });
-      } else if (action === "farmStart") {
-        out.value = JSON.stringify(a.farmAutoStart({ mode: String(p.mode || "visit") }));
-      } else if (action === "farmState") {
-        out.value = JSON.stringify(a.farmAutoState());
-      } else if (action === "farmStop") {
-        if (a.farmAutoStop) a.farmAutoStop();
-        out.value = JSON.stringify({ ok: true });
-      } else if (action === "mazeQuery") {
-        out.value = JSON.stringify(a.mazeQuery());
       } else if (action === "pickState") {
         out.value = JSON.stringify(window.__zzPick || null);
       } else if (action === "gachaReady") {
@@ -1343,601 +1311,14 @@
     return out;
   }
 
-  function fmtPower(value) {
-    var n = Number(value);
-    if (!isFinite(n)) return "0";
-    return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  }
-
-  function isPlaceholderPower(value) {
-    var n = Number(value);
-    return isFinite(n) && n >= 0 && n <= 300 && n % 100 === 0;
-  }
-
-  function memberPowerText(value) {
-    return isPlaceholderPower(value) ? "未配置" : fmtPower(value);
-  }
-
-  function groupPower(members) {
-    var total = 0, unset = 0, real = 0;
-    (members || []).forEach(function (m) {
-      if (isPlaceholderPower(m.power)) unset += 1;
-      else { real += 1; total += Number(m.power || 0); }
-    });
-    return { total: total, unset: unset, hasReal: real > 0 };
-  }
-
-  function guildTeamText(teams) {
-    if (!teams || !teams.length) return "未读取";
-    return teams.map(function (team) {
-      return "队" + (team.slot || "?") + " " + fmtPower(team.power || 0);
-    }).join(" / ");
-  }
-
-  function renderGuild(rows) {
-    guildRows = (rows || []).slice().sort(function (a, b) {
-      return (Number(a.camp) || 0) - (Number(b.camp) || 0)
-        || (Number(a.id) || 0) - (Number(b.id) || 0);
-    });
-    var ownCount = 0, ownPower = 0, ownUnset = 0;
-    var enemyCount = 0, enemyPower = 0, enemyUnset = 0;
-    var html = guildRows.map(function (row) {
-      var camp = Number(row.camp) || 0;
-      var label = camp === 1 ? "我方" : "敌方";
-      var members = row.members || [];
-      var g = groupPower(members);
-      var count = row.error ? 0 : Number(row.count || members.length);
-      var powerText = row.error ? "0" : (members.length && !g.hasReal ? "未配置" : fmtPower(g.total));
-      var summary;
-      if (row.error) {
-        summary = "查询失败：" + escapeHtml(row.error);
-      } else if (!members.length) {
-        summary = "（无人驻守）";
-      } else {
-        var cache = guildTeamsCache[(Number(row.camp) || 0) + ":" + (Number(row.id) || 0)] || null;
-        summary = members.slice(0, 4).map(function (m) {
-          var teams = cache && cache[m.id];
-          var teamText = teams ? "，三队 " + guildTeamText(teams) : "";
-          return escapeHtml(m.name || m.id || "?") + "(" + memberPowerText(m.power) + teamText + ")";
-        }).join("、");
-        if (members.length > 4) summary += " 等 " + members.length + " 人";
-      }
-      if (camp === 1) { ownCount += count; ownPower += g.total; ownUnset += g.unset; }
-      else if (camp === 2) { enemyCount += count; enemyPower += g.total; enemyUnset += g.unset; }
-      return '<div class="list-row"><b>' + label + " " + (Number(row.id) || 0) + ' 号</b>'
-        + " · " + count + " 人 · 总战力 " + powerText
-        + '<br><span class="muted">' + summary + "</span></div>";
-    }).join("");
-    var list = $("gList");
-    if (list) list.innerHTML = html || '<div class="info">没有数据</div>';
-    var hint = (ownUnset + enemyUnset) ? ("（" + (ownUnset + enemyUnset) + " 人未配置队伍）") : "";
-    var status = $("gStatus");
-    if (status) {
-      status.textContent = "我方 " + ownCount + " 人 / 战力 " + fmtPower(ownPower)
-        + "；敌方 " + enemyCount + " 人 / 战力 " + fmtPower(enemyPower) + hint;
-    }
-  }
-
-  function guildQuery() {
-    var camp = Number(($("gCamp") || {}).value) || 0;
-    guildTeamsCache = {};
-    $("gStatus").textContent = "查询中…";
-    gameRpcJson("guildStart", { camp: camp }, function (res, error) {
-      if (error || !res || !res.ok) {
-        $("gStatus").textContent = "查询失败：" + (error || (res && res.error) || "运行时还没注入");
-        return;
-      }
-      $("gStatus").textContent = "查询中 0/" + (res.total || 26) + "…";
-      if (guildTimer) clearInterval(guildTimer);
-      var busy = false;
-      guildTimer = setInterval(function () {
-        if (busy) return;
-        busy = true;
-        gameRpcJson("guildState", {}, function (st, err) {
-          busy = false;
-          if (err || !st) return;
-          if (st.running) {
-            $("gStatus").textContent = "查询中 " + (st.done || 0) + "/" + (st.total || 0) + "…";
-            return;
-          }
-          clearInterval(guildTimer);
-          guildTimer = null;
-          renderGuild(st.rows || []);
-        });
-      }, 800);
-    });
-  }
-
-  function guildReadTeams(done) {
-    var rows = (guildRows || []).filter(function (row) {
-      return (row.members || []).length && !row.error;
-    });
-    if (!rows.length) {
-      $("gStatus").textContent = "没有可读取的据点";
-      if (done) done(0);
-      return;
-    }
-    var index = 0;
-    var errors = 0;
-
-    function next() {
-      if (index >= rows.length) {
-        renderGuild(guildRows);
-        $("gStatus").textContent = "分队战力已读取";
-        if (done) done(errors);
-        return;
-      }
-      var row = rows[index];
-      var camp = Number(row.camp) || 0;
-      var spot = Number(row.id) || 0;
-      var key = camp + ":" + spot;
-      if (guildTeamsCache[key]) {
-        index += 1;
-        next();
-        return;
-      }
-      $("gStatus").textContent = "读取分队 " + (index + 1) + "/" + rows.length
-        + "（" + (camp === 1 ? "我方" : "敌方") + " " + spot + "号）…";
-      gameRpcJson("guildTeamsStart", { camp: camp, spot: spot }, function (res, error) {
-        if (error || !res || !res.ok) {
-          errors += 1;
-          index += 1;
-          next();
-          return;
-        }
-        function poll() {
-          gameRpcJson("guildTeamsState", {}, function (st, err) {
-            if (err || !st) {
-              errors += 1;
-              index += 1;
-              next();
-              return;
-            }
-            if (st.running) {
-              setTimeout(poll, 400);
-              return;
-            }
-            guildTeamsCache[key] = st.teams || {};
-            renderGuild(guildRows);
-            index += 1;
-            next();
-          });
-        }
-        poll();
-      });
-    }
-
-    next();
-  }
-
-  function guildTsvCell(value) {
-    var text = String(value === null || value === undefined ? "" : value);
-    return text.replace(/[\t\r\n]+/g, " ");
-  }
-
-  function saveTextFile(name, text, cb) {
-    function finish(path, url) {
-      guildExportFile = { name: name, path: path || "", url: url || "" };
-      cb("已导出：" + (path || url || name) + "（内容 " + text.length + " 字符）");
-    }
-
-    function copyFallback() {
-      copyText(text);
-      cb("保存失败，已复制到剪贴板");
-    }
-
-    if (!window.plus) {
-      copyText(text);
-      cb("已复制到剪贴板");
-      return;
-    }
-
-    // Android 10+：用 MediaStore 写入系统「下载/小太阳脚本」，文件管理器可见
-    if (plus.android) {
-      var uri = null;
-      var resolver = null;
-      try {
-        var Downloads = plus.android.importClass("android.provider.MediaStore$Downloads");
-        var ContentValues = plus.android.importClass("android.content.ContentValues");
-        var Environment = plus.android.importClass("android.os.Environment");
-        var values = new ContentValues();
-        values.put("_display_name", name);
-        values.put("mime_type", "text/plain");
-        values.put("relative_path", "Download/小太阳脚本");
-        resolver = plus.android.runtimeMainActivity().getContentResolver();
-        uri = resolver.insert(Downloads.EXTERNAL_CONTENT_URI, values);
-        if (uri) {
-          var os = resolver.openOutputStream(uri);
-          var OutputStreamWriter = plus.android.importClass("java.io.OutputStreamWriter");
-          var writer = new OutputStreamWriter(os);
-          writer.write(text, 0, text.length);
-          writer.flush();
-          writer.close();
-          var down = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-          var full = down.getAbsolutePath() + "/小太阳脚本/" + name;
-          finish(full, String(uri.toString()));
-          return;
-        }
-      } catch (e) {
-        try {
-          if (uri && resolver) resolver.delete(uri, null, null);
-        } catch (e2) { /* ignore */ }
-      }
-    }
-
-    // 旧系统或 MediaStore 失败：写到 5+ 应用下载目录
-    if (plus.io) {
-      try {
-        plus.io.resolveLocalFileSystemURL("_downloads/", function (root) {
-          root.getDirectory("小太阳脚本", { create: true }, function (dirEntry) {
-            dirEntry.getFile(name, { create: true }, function (entry) {
-              entry.createWriter(function (writer) {
-                writer.onwrite = function () {
-                  var url = "";
-                  var path = "";
-                  try { url = entry.toLocalURL(); } catch (e) { url = ""; }
-                  try { path = plus.io.convertLocalFileSystemURL(url) || url; } catch (e) { path = url; }
-                  finish(path, url);
-                };
-                writer.onerror = copyFallback;
-                writer.write(text);
-              }, copyFallback);
-            }, copyFallback);
-          }, copyFallback);
-        }, copyFallback);
-        return;
-      } catch (e) { /* fall through */ }
-    }
-    copyFallback();
-  }
-
-  function guildExport() {
-    if (!guildRows.length) {
-      $("gStatus").textContent = "请先查询据点";
-      return;
-    }
-    guildReadTeams(function () {
-      var lines = [[
-        "阵营", "据点", "序号", "成员", "总战力",
-        "队1战力", "队2战力", "队3战力", "等级", "区服", "ID"
-      ]];
-      guildRows.forEach(function (row) {
-        var camp = Number(row.camp) || 0;
-        var label = camp === 1 ? "我方" : "敌方";
-        var spot = Number(row.id) || 0;
-        var cache = guildTeamsCache[camp + ":" + spot] || {};
-        (row.members || []).forEach(function (member, index) {
-          var teams = cache[member.id] || [];
-          var bySlot = {};
-          teams.forEach(function (team) {
-            bySlot[Number(team.slot) || 0] = Number(team.power) || 0;
-          });
-          lines.push([
-            label, spot, index + 1, member.name || "?",
-            Number(member.power) || 0,
-            bySlot[1] === undefined ? "" : bySlot[1],
-            bySlot[2] === undefined ? "" : bySlot[2],
-            bySlot[3] === undefined ? "" : bySlot[3],
-            member.level || 0, member.server || "", member.id || ""
-          ]);
-        });
-      });
-      lines.push([]);
-      lines.push(["汇总"]);
-      lines.push(["阵营", "人数", "真实总战力", "未配置人数"]);
-      [1, 2].forEach(function (camp) {
-        var members = [];
-        guildRows.forEach(function (row) {
-          if ((Number(row.camp) || 0) === camp) {
-            members = members.concat(row.members || []);
-          }
-        });
-        var g = groupPower(members);
-        lines.push([camp === 1 ? "我方" : "敌方", members.length, g.total, g.unset]);
-      });
-      var text = "\ufeff" + lines.map(function (line) {
-        return line.map(guildTsvCell).join("\t");
-      }).join("\r\n");
-      var stamp = new Date();
-      function pad(n) { return n < 10 ? "0" + n : "" + n; }
-      var name = "公会战情报_" + stamp.getFullYear() + pad(stamp.getMonth() + 1)
-        + pad(stamp.getDate()) + "_" + pad(stamp.getHours()) + pad(stamp.getMinutes()) + ".txt";
-      saveTextFile(name, text, function (message) {
-        $("gStatus").textContent = message;
-      });
-    });
-  }
-
-  function guildShare() {
-    if (!guildExportFile || !(guildExportFile.url || guildExportFile.path)) {
-      $("gStatus").textContent = "请先点「全部导出」";
-      return;
-    }
-    var url = guildExportFile.url || "";
-    var path = guildExportFile.path || "";
-
-    // Android 原生分享：用 content:// 带上 TXT 文件本体
-    if (window.plus && plus.android && url.indexOf("content://") === 0) {
-      try {
-        var Intent = plus.android.importClass("android.content.Intent");
-        var Uri = plus.android.importClass("android.net.Uri");
-        var intent = new Intent(Intent.ACTION_SEND);
-        intent.setType("text/plain");
-        intent.putExtra(Intent.EXTRA_STREAM, Uri.parse(url));
-        var ClipData = plus.android.importClass("android.content.ClipData");
-        intent.setClipData(ClipData.newRawUri("公会战情报", Uri.parse(url)));
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        var chooser = Intent.createChooser(intent, "分享公会战情报");
-        plus.android.runtimeMainActivity().startActivity(chooser);
-        $("gStatus").textContent = "已打开分享";
-        return;
-      } catch (e) { /* 继续尝试 5+ 分享 */ }
-    }
-
-    try {
-      if (window.plus && plus.share && plus.share.sendWithSystem) {
-        plus.share.sendWithSystem({
-          type: "file",
-          content: "公会战情报",
-          files: [path || url]
-        }, function () {
-          $("gStatus").textContent = "已打开分享";
-        }, function () {
-          copyText(path || url);
-          $("gStatus").textContent = "分享不可用，已复制文件路径";
-        });
-        return;
-      }
-    } catch (e) { /* ignore */ }
-    copyText(path || url);
-    $("gStatus").textContent = "已复制文件路径";
-  }
-
-  function guildOpenFile() {
-    if (!guildExportFile || !(guildExportFile.url || guildExportFile.path)) {
-      $("gStatus").textContent = "请先点「全部导出」";
-      return;
-    }
-    var url = guildExportFile.url || "";
-    if (window.plus && plus.android && url.indexOf("content://") === 0) {
-      try {
-        var Intent = plus.android.importClass("android.content.Intent");
-        var Uri = plus.android.importClass("android.net.Uri");
-        var intent = new Intent(Intent.ACTION_VIEW);
-        intent.setDataAndType(Uri.parse(url), "text/plain");
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        plus.android.runtimeMainActivity().startActivity(intent);
-        return;
-      } catch (e) { /* 没有能打开 txt 的应用 */ }
-    }
-    guildShare();
-  }
-
-  function guildCopyPath() {
-    if (!guildExportFile) {
-      $("gStatus").textContent = "请先点「全部导出」";
-      return;
-    }
-    var path = guildExportFile.path || guildExportFile.url || "";
-    copyText(path);
-    $("gStatus").textContent = "已复制路径：" + path;
-  }
-
-  function guildCopy() {
-    if (!guildRows.length) {
-      $("gStatus").textContent = "还没有查询结果";
-      return;
-    }
-    var lines = [];
-    guildRows.forEach(function (row) {
-      var camp = Number(row.camp) === 1 ? "我方" : "敌方";
-      var members = row.members || [];
-      var g = groupPower(members);
-      var powerText = row.error ? "0" : (members.length && !g.hasReal ? "未配置" : fmtPower(g.total));
-      lines.push(camp + " " + (Number(row.id) || 0) + " 号据点  人数 "
-        + (row.error ? 0 : Number(row.count || members.length)) + "  总战力 " + powerText);
-      if (g.unset) lines.push("  其中 " + g.unset + " 人未配置队伍（占位战力不计入总战力）");
-      if (row.error) {
-        lines.push("  查询失败：" + row.error);
-        return;
-      }
-      var cache = guildTeamsCache[(Number(row.camp) || 0) + ":" + (Number(row.id) || 0)] || {};
-      members.forEach(function (m) {
-        var teams = cache[m.id];
-        lines.push("  " + (m.name || "?") + "  总战力 " + memberPowerText(m.power)
-          + "  三队 " + guildTeamText(teams)
-          + "  等级 " + (m.level || 0) + "  区服 " + (m.server || "-")
-          + "  ID " + (m.id || "-"));
-      });
-    });
-    copyText(lines.join("\n"));
-    $("gStatus").textContent = "已复制 " + guildRows.length + " 条据点记录";
-  }
-
   function pctText(value) {
     var n = Number(value);
     return isFinite(n) ? n.toFixed(2) + "%" : "-";
   }
 
-  function renderMaze(snap, cached) {
-    mazeLast = snap;
-    var summary = "难度 " + (snap.difficulty || "-")
-      + " · 第 " + (snap.floor || "-") + " 层"
-      + " · 首领 " + (snap.bossId || "-")
-      + " · 总血量 " + fmtPower(snap.maxHp || 0)
-      + " · 抗暴击 " + pctText(snap.antiCrit)
-      + " · 抗暴伤 " + pctText(snap.antiCritDamage)
-      + " · 命中 " + pctText(snap.hitRate);
-    $("mSummary").textContent = summary;
-    var attrs = snap.attributes || [];
-    $("mList").innerHTML = attrs.length ? attrs.map(function (a) {
-      return '<div class="list-row"><b>' + escapeHtml(a.name || ("属性 #" + a.id))
-        + "</b>：" + escapeHtml(a.value || a.raw || "") + "</div>";
-    }).join("") : '<div class="info">没有读到属性列表</div>';
-    var stamp = snap.capturedAt || "";
-    $("mStatus").textContent = cached
-      ? ("显示上次查询结果（" + (stamp || "时间未知") + "）")
-      : ("查询成功：" + (stamp || "已记录"));
-  }
-
-  function queryMaze(manual) {
-    gameRpcJson("mazeQuery", {}, function (res, error) {
-      if (error || !res) {
-        if (manual) $("mStatus").textContent = "查询失败：" + (error || "运行时还没注入");
-        return;
-      }
-      if (res.ok && res.snapshot) {
-        var stamp = String(res.snapshot.capturedAt || "");
-        if (!manual && stamp === mazeLastStamp) return;
-        mazeLastStamp = stamp;
-        renderMaze(res.snapshot, false);
-        return;
-      }
-      if (res.cached) {
-        var cachedStamp = String(res.cached.capturedAt || "cached");
-        if (!manual && cachedStamp === mazeLastStamp) return;
-        mazeLastStamp = cachedStamp;
-        renderMaze(res.cached, true);
-        $("mStatus").textContent = "当前不在首领战斗：" + (res.error || "") + "（下面是上次结果）";
-        return;
-      }
-      if (manual) $("mStatus").textContent = "查询失败：" + (res.error || "运行时还没注入");
-    });
-  }
-
-  function startMazeAuto() {
-    if (mazeTimer) clearInterval(mazeTimer);
-    queryMaze(false);
-    mazeTimer = setInterval(function () {
-      var panel = $("mazePanel");
-      if (!panel || !panel.classList.contains("open")) {
-        clearInterval(mazeTimer);
-        mazeTimer = null;
-        return;
-      }
-      queryMaze(false);
-    }, 2000);
-  }
-
-  function mazeCopy() {
-    if (!mazeLast) {
-      $("mStatus").textContent = "还没有查询结果";
-      return;
-    }
-    var lines = [$("mSummary").textContent];
-    (mazeLast.attributes || []).forEach(function (a) {
-      lines.push((a.name || ("属性 #" + a.id)) + "：" + (a.value || a.raw || ""));
-    });
-    copyText(lines.join("\n"));
-    $("mStatus").textContent = "已复制首领属性";
-  }
-
-  function arenaReadConfig() {
-    function num(id, def, min, max) {
-      var el = $(id);
-      var value = el ? parseInt(String(el.value || ""), 10) : def;
-      if (!isFinite(value)) value = def;
-      return Math.max(min, Math.min(max, value));
-    }
-    return {
-      count: num("arenaCount", 0, 0, 99),
-      target: num("arenaTarget", 3, 0, 6),
-      gap: num("arenaGap", 12, 2, 60),
-      native: !!($("arenaNative") && $("arenaNative").checked)
-    };
-  }
-
-  function arenaSaveConfig(cfg) {
-    try {
-      localStorage.setItem("zz_arena_count", String(cfg.count));
-      localStorage.setItem("zz_arena_target", String(cfg.target));
-      localStorage.setItem("zz_arena_gap", String(cfg.gap));
-      localStorage.setItem("zz_arena_native", cfg.native ? "1" : "0");
-    } catch (e) { /* ignore */ }
-  }
-
-  function arenaLoadConfig() {
-    try {
-      if ($("arenaCount")) $("arenaCount").value = localStorage.getItem("zz_arena_count") || "0";
-      if ($("arenaTarget")) $("arenaTarget").value = localStorage.getItem("zz_arena_target") || "3";
-      if ($("arenaGap")) $("arenaGap").value = localStorage.getItem("zz_arena_gap") || "12";
-      if ($("arenaNative")) $("arenaNative").checked = localStorage.getItem("zz_arena_native") === "1";
-    } catch (e) { /* ignore */ }
-  }
-
-  function arenaSetRunning(running) {
-    var start = $("arenaStart");
-    var stop = $("arenaStop");
-    if (start) start.disabled = !!running;
-    if (stop) stop.disabled = !running;
-  }
-
-  function arenaStart() {
-    var cfg = arenaReadConfig();
-    arenaSaveConfig(cfg);
-    var payload = {
-      count: cfg.count,
-      takeFirst: false,
-      targetIndex: cfg.target,
-      gapMs: cfg.gap * 1000,
-      native: cfg.native
-    };
-    var code = "(function(){try{var a=window.__zzAssist;"
-      + "if(!a||!a.arenaStart)return JSON.stringify({ok:false,message:'运行时还没注入'});"
-      + "return JSON.stringify(a.arenaStart(" + JSON.stringify(payload) + "));"
-      + "}catch(e){return JSON.stringify({ok:false,message:String((e&&e.message)||e)})}})()";
-    var raw = unquote(evalGame(code));
-    var res = {};
-    try { res = JSON.parse(raw) || {}; } catch (e) { res = {}; }
-    if (!res.ok) {
-      if ($("arenaStatus")) $("arenaStatus").textContent = res.message || "启动失败";
-      return;
-    }
-    arenaSetRunning(true);
-    if ($("arenaStatus")) $("arenaStatus").textContent = "开始挑战…";
-    if (arenaTimer) clearInterval(arenaTimer);
-    arenaTimer = setInterval(arenaPoll, 900);
-    arenaPoll();
-  }
-
-  function arenaStop() {
-    try {
-      evalGame("(window.__zzAssist&&window.__zzAssist.arenaStop&&window.__zzAssist.arenaStop(),'ok')");
-    } catch (e) { /* ignore */ }
-    if (arenaTimer) { clearInterval(arenaTimer); arenaTimer = null; }
-    arenaSetRunning(false);
-    if ($("arenaStatus")) $("arenaStatus").textContent = "已停止";
-  }
-
-  function arenaPoll() {
-    var raw = unquote(evalGame(
-      "(function(){try{var a=window.__zzAssist;if(!a||!a.arenaState)return 'null';return JSON.stringify(a.arenaState());}catch(e){return 'null'}})()"
-    ));
-    var st = null;
-    try { st = JSON.parse(raw); } catch (e) { st = null; }
-    if (!st) return;
-    var text = "竞技场：" + (st.step || "") + " · 已打 " + (st.done || 0) + " 场";
-    if (st.rank) text += " · " + st.rank;
-    if (st.last) text += " · " + st.last;
-    if (st.toast) text += " · 提示：" + st.toast;
-    if (st.error) text += " · " + st.error;
-    if ($("arenaStatus")) $("arenaStatus").textContent = text;
-    if (!st.running) {
-      if (arenaTimer) { clearInterval(arenaTimer); arenaTimer = null; }
-      arenaSetRunning(false);
-      if ($("arenaStatus")) $("arenaStatus").textContent = "已结束：" + text.replace(/^竞技场：/, "");
-    }
-  }
-
   function showFeature(key) {
     var features = [
-      ["daily", "dailyPanel", "playDaily"],
-      ["arena", "arenaPanel", "playArena"],
-      ["plank", "plankPanel", "playPlank"],
-      ["farm", "farmPanel", "playFarm"],
-      ["talisman", "talismanPanel", "playTalisman"],
-      ["guild", "guildPanel", "playGuild"],
-      ["maze", "mazePanel", "playMaze"]
+      ["plank", "plankPanel", "playPlank"]
     ];
     features.forEach(function (item) {
       var name = item[0];
@@ -1953,9 +1334,6 @@
         }, 80);
       }
     });
-    if (guildTimer) { clearInterval(guildTimer); guildTimer = null; }
-    if (mazeTimer) { clearInterval(mazeTimer); mazeTimer = null; }
-    if (key === "maze") startMazeAuto();
   }
 
   var plankRunning = false;
@@ -2024,126 +1402,6 @@
     });
   }
 
-  var farmRunning = false;
-  var farmTimer = null;
-  var farmLast = "";
-  var farmLogLines = [];
-
-  function farmSetStatus(text) {
-    var el = $("farmStatus");
-    if (el) el.textContent = String(text || "");
-  }
-
-  function farmLog(text) {
-    var el = $("farmLog");
-    if (!el) return;
-    var line = String(text || "").trim();
-    if (!line) return;
-    farmLogLines.push(line);
-    if (farmLogLines.length > 8) farmLogLines.shift();
-    el.textContent = farmLogLines.join("\n");
-  }
-
-  function farmReset() {
-    farmRunning = false;
-    if (farmTimer) {
-      clearTimeout(farmTimer);
-      farmTimer = null;
-    }
-  }
-
-  function farmPoll() {
-    if (!farmRunning) return;
-    gameRpcJson("farmState", {}, function (st, err) {
-      if (err || !st) {
-        farmSetStatus("读取状态失败：" + (err || "无返回"));
-        farmTimer = setTimeout(farmPoll, 900);
-        return;
-      }
-      if (st.error) {
-        farmSetStatus("失败：" + st.error);
-        farmLog("停止：" + st.error);
-        farmReset();
-        return;
-      }
-      if (!st.running) {
-        farmSetStatus("已结束：" + (st.last || "完成"));
-        farmLog("结束：" + (st.last || "完成"));
-        farmReset();
-        return;
-      }
-      var mode = String(st.mode || "");
-      var text = mode === "auto" ? "自动循环" : (mode === "own" ? "收菜" : "偷菜/施肥");
-      if (mode === "auto") {
-        var phase = String(st.phase || "");
-        text += phase === "visit" ? " · 好友农场"
-          : ((phase === "enter" || phase === "leave") ? " · 切换农场" : " · 个人农场");
-      }
-      text += "：已处理 " + (Number(st.steps) || 0) + " 次";
-      if (st.emptyPlots) text += " · 空地 " + st.emptyPlots + " 块";
-      var counters = st.counters || {};
-      if (mode !== "own" && counters.known) {
-        text += " · 偷菜剩 " + (counters.steal || 0) + " · 施肥剩 " + (counters.fertilize || 0);
-      }
-      if (mode !== "visit") {
-        if (st.ownMature) text += " · 成熟 " + st.ownMature + " 块";
-        var nextAt = Number(st.nextOwnAt) || 0;
-        var left = nextAt ? nextAt - Math.floor(Date.now() / 1000) : -1;
-        if (left > 0) {
-          var lh = Math.floor(left / 3600);
-          var lm = Math.floor((left % 3600) / 60);
-          var ls = left % 60;
-          text += " · 下次成熟 " + (lh ? lh + ":" : "") +
-            (lm < 10 ? "0" + lm : lm) + ":" + (ls < 10 ? "0" + ls : ls);
-        }
-      }
-      if (st.last) text += " · " + st.last;
-      farmSetStatus(text);
-      if (st.last && st.last !== farmLast) {
-        farmLast = st.last;
-        farmLog(st.last);
-      }
-      farmTimer = setTimeout(farmPoll, 700);
-    });
-  }
-
-  function farmStart(mode, retry) {
-    retry = Number(retry) || 0;
-    if (farmRunning) {
-      farmStop();
-      setTimeout(function () { farmStart(mode, retry); }, 350);
-      return;
-    }
-    gameRpcJson("farmStart", { mode: mode }, function (result, error) {
-      if (error || !result) {
-        if (retry < 8) {
-          farmSetStatus("正在连接游戏运行时…");
-          setTimeout(function () { farmStart(mode, retry + 1); }, 700);
-          return;
-        }
-        farmSetStatus("启动失败：" + (error || "游戏没有返回"));
-        farmLog("启动失败：" + (error || "游戏没有返回"));
-        return;
-      }
-      if (!result.ok) {
-        farmSetStatus(result.message || "启动失败");
-        farmLog(result.message || "启动失败");
-        return;
-      }
-      farmRunning = true;
-      farmLast = "";
-      farmSetStatus("运行中…");
-      farmLog("开始：" + (mode === "auto" ? "自动循环" : (mode === "own" ? "收自己的菜" : "偷菜/施肥")));
-      farmPoll();
-    });
-  }
-
-  function farmStop() {
-    gameRpcJson("farmStop", {}, function () { /* ignore */ });
-    farmReset();
-    farmSetStatus("已停止");
-    farmLog("已停止农场自动");
-  }
 
   function setClickTp(on, retried) {
     clickTpOn = !!on;
@@ -2263,14 +1521,6 @@
     if (blinkFilter) blinkFilter.onchange = refreshMonsterList;
     var clickTpCheck = $("blinkClickTp");
     if (clickTpCheck) clickTpCheck.onchange = function () { setClickTp(!!clickTpCheck.checked); };
-    var playDailyBtn = $("playDaily");
-    if (playDailyBtn) playDailyBtn.onclick = function () { showFeature("daily"); };
-    var playArenaBtn = $("playArena");
-    if (playArenaBtn) playArenaBtn.onclick = function () { showFeature("arena"); };
-    var arenaStartBtn = $("arenaStart");
-    if (arenaStartBtn) arenaStartBtn.onclick = arenaStart;
-    var arenaStopBtn = $("arenaStop");
-    if (arenaStopBtn) arenaStopBtn.onclick = arenaStop;
     var playPlankBtn = $("playPlank");
     if (playPlankBtn) playPlankBtn.onclick = function () {
       needLicense("跳一跳", function () { showFeature("plank"); });
@@ -2279,57 +1529,6 @@
     if (plankRunBtn) plankRunBtn.onclick = function () {
       needLicense("跳一跳", togglePlank);
     };
-    var playTalismanBtn = $("playTalisman");
-    if (playTalismanBtn) playTalismanBtn.onclick = function () { showFeature("talisman"); };
-    var playGuildBtn = $("playGuild");
-    if (playGuildBtn) playGuildBtn.onclick = function () {
-      needLicense("公会情报", function () { showFeature("guild"); });
-    };
-    var playMazeBtn = $("playMaze");
-    if (playMazeBtn) playMazeBtn.onclick = function () { showFeature("maze"); };
-    var gQueryBtn = $("gQuery");
-    if (gQueryBtn) gQueryBtn.onclick = function () {
-      needLicense("公会情报", guildQuery);
-    };
-    var gCopyBtn = $("gCopy");
-    if (gCopyBtn) gCopyBtn.onclick = function () {
-      needLicense("公会情报", guildCopy);
-    };
-    var gTeamsBtn = $("gTeams");
-    if (gTeamsBtn) gTeamsBtn.onclick = function () {
-      needLicense("公会情报", function () { guildReadTeams(); });
-    };
-    var gExportBtn = $("gExport");
-    if (gExportBtn) gExportBtn.onclick = function () {
-      needLicense("公会情报", guildExport);
-    };
-    var gOpenBtn = $("gOpen");
-    if (gOpenBtn) gOpenBtn.onclick = function () {
-      needLicense("公会情报", guildOpenFile);
-    };
-    var gShareBtn = $("gShare");
-    if (gShareBtn) gShareBtn.onclick = function () {
-      needLicense("公会情报", guildShare);
-    };
-    var gPathBtn = $("gPath");
-    if (gPathBtn) gPathBtn.onclick = function () {
-      needLicense("公会情报", guildCopyPath);
-    };
-    var playFarmBtn = $("playFarm");
-    if (playFarmBtn) playFarmBtn.onclick = function () { showFeature("farm"); };
-    var farmAutoBtn = $("farmAuto");
-    if (farmAutoBtn) farmAutoBtn.onclick = function () { farmStart("auto"); };
-    var farmOwnBtn = $("farmOwn");
-    if (farmOwnBtn) farmOwnBtn.onclick = function () { farmStart("own"); };
-    var farmVisitBtn = $("farmVisit");
-    if (farmVisitBtn) farmVisitBtn.onclick = function () { farmStart("visit"); };
-    var farmStopBtn = $("farmStop");
-    if (farmStopBtn) farmStopBtn.onclick = farmStop;
-    var mQueryBtn = $("mQuery");
-    if (mQueryBtn) mQueryBtn.onclick = function () { queryMaze(true); };
-    var mCopyBtn = $("mCopy");
-    if (mCopyBtn) mCopyBtn.onclick = mazeCopy;
-    arenaLoadConfig();
     var homeVer = $("homeVer");
     if (homeVer) {
       var rv = (String(window.ZZ_RUNTIME || "").match(/const VERSION = (\d+);/) || [])[1] || "";
@@ -2800,8 +1999,6 @@
             if (b2) b2.classList.remove("sel");
           });
           if (pair[0] !== "catPlay") {
-            if (guildTimer) { clearInterval(guildTimer); guildTimer = null; }
-            if (mazeTimer) { clearInterval(mazeTimer); mazeTimer = null; }
           }
           if (willOpen) {
             sec.classList.add("open");
@@ -2841,9 +2038,6 @@
     }, false);
     cleanupStaleWebviews();
     loadRunnerSource();
-    if (window.ZZLicense) {
-      window.ZZLicense.init({ evalGame: evalGame, copyText: copyText });
-    }
     bind();
     showPage("pageHome");
   }

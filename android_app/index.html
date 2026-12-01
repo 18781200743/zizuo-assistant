@@ -78,44 +78,6 @@
       padding: 12px; background: #2f7fe8; color: #fff; font-size: 15px; font-weight: 700;
     }
 
-    /* 密钥弹层 */
-    .theme-btn.ok { color: #86efac; border-color: rgba(134, 239, 172, .6); }
-    body.day .theme-btn.ok { color: #15803d; border-color: #9ed8b4; background: #eefaf3; }
-    .lic-mask {
-      position: fixed; left: 0; top: 0; right: 0; bottom: 0; z-index: 80;
-      display: none; align-items: center; justify-content: center; padding: 18px;
-      background: rgba(4, 8, 18, .78);
-    }
-    .lic-mask.active { display: flex; }
-    .lic-box {
-      width: 100%; max-width: 340px; max-height: 92vh; overflow-y: auto;
-      background: #ffffff; color: #1f2937; border-radius: 18px;
-      padding: 14px 16px 16px; box-shadow: 0 18px 50px rgba(0, 0, 0, .5);
-    }
-    .lic-top { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
-    .lic-top button {
-      border: 0; background: #eef2f9; color: #1c4f9c; border-radius: 10px;
-      padding: 7px 10px; font-size: 14px; font-weight: 700;
-    }
-    .lic-top b { font-size: 17px; }
-    .lic-qr { display: block; width: 170px; max-width: 60%; margin: 6px auto 8px; border-radius: 8px; }
-    .lic-note { text-align: center; color: #8a94a6; font-size: 12px; line-height: 1.6; margin-bottom: 10px; }
-    .lic-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 14px; }
-    .lic-row span { flex: 0 0 52px; color: #4b5768; }
-    .lic-row input {
-      flex: 1; min-width: 0; border: 1px solid #cfd9ea; border-radius: 9px;
-      padding: 9px 10px; font-size: 14px; color: #1a4d8f; background: #f7f9fd;
-    }
-    .lic-row input#licKey { color: #1f2937; background: #ffffff; font-family: Consolas, monospace; }
-    .lic-row button {
-      border: 0; background: #eef2ff; color: #1e3a8a; border-radius: 9px;
-      padding: 8px 10px; font-size: 13px; font-weight: 700;
-    }
-    .lic-status { min-height: 18px; margin: 6px 0 2px; color: #b45309; font-size: 12px; text-align: center; }
-    .lic-status.ok { color: #15803d; }
-    .lic-btns { display: flex; gap: 10px; margin-top: 8px; }
-    .lic-btns .btn { flex: 1; }
-
     .card {
       background: var(--card); border: 1px solid var(--card-line);
       border-radius: 16px; padding: 16px; box-shadow: var(--shadow);
@@ -466,7 +428,6 @@
         <div class="home-sub">小太阳脚本 · 安卓版</div>
       </div>
       <div class="head-btns">
-        <button class="theme-btn" id="btnLicense">密钥</button>
         <button class="theme-btn" id="btnSponsor">赞助</button>
         <button class="theme-btn" id="btnTheme">☾ 夜间</button>
       </div>
@@ -508,32 +469,6 @@
       <img src="img/sponsor_qr.png" alt="微信收款二维码">
       <p class="fine">赞助完全自愿，不影响任何功能</p>
       <button id="sponsorClose">关闭</button>
-    </div>
-  </div>
-
-  <!-- 密钥 -->
-  <div class="lic-mask" id="licMask">
-    <div class="lic-box">
-      <div class="lic-top">
-        <button id="licClose">‹ 返回</button>
-        <b>密钥</b>
-      </div>
-      <img class="lic-qr" src="img/pay_qr.png" alt="购买密钥">
-      <div class="lic-note">先进入游戏再获取ID<br>一个ID一个账户</div>
-      <div class="lic-row">
-        <span>游戏ID</span>
-        <input id="licId" readonly>
-        <button id="licCopy">复制</button>
-      </div>
-      <div class="lic-row">
-        <span>密钥</span>
-        <input id="licKey" autocomplete="off" placeholder="XS-XXXX-XXXX-XXXX">
-      </div>
-      <div class="lic-status" id="licStatus"></div>
-      <div class="lic-btns">
-        <button class="btn primary" id="licOk">确认</button>
-        <button class="btn dark" id="licCancel">取消</button>
-      </div>
     </div>
   </div>
 
@@ -687,43 +622,7 @@
     <div class="sec" id="secPlay">
       <div class="sec-title">功能玩法</div>
       <div class="grid feature-grid">
-        <button class="btn feature-btn" id="playArena">荣耀竞技场</button>
-        <button class="btn feature-btn" id="playPlank">跳一跳</button>
-        <button class="btn feature-btn" id="playFarm">农场</button>
-        <button class="btn feature-btn" id="playGuild">公会情报</button>
-        <button class="btn feature-btn full" id="playMaze">公会迷宫</button>
-      </div>
-
-      <div class="feature-panel" id="dailyPanel">
-        <div class="info">日常任务：下一步实现。</div>
-      </div>
-
-      <div class="feature-panel" id="arenaPanel">
-        <div class="info">
-          先打开游戏里的荣耀竞技场，再点开始。默认逐场挑战并等待游戏过场结束；
-          免费 3 次/天，用完后每场消耗 10 绿钻。
-        </div>
-        <div class="row">
-          <span>挑战次数</span>
-          <input class="num" id="arenaCount" type="number" value="0" min="0" max="99">
-        </div>
-        <div class="row">
-          <span>打第几个</span>
-          <input class="num" id="arenaTarget" type="number" value="3" min="0" max="6">
-        </div>
-        <div class="row">
-          <span>每场间隔</span>
-          <input class="num" id="arenaGap" type="number" value="12" min="2" max="60">
-          <span>秒</span>
-        </div>
-        <div class="row">
-          <label class="muted"><input type="checkbox" id="arenaNative"> 用游戏自带自动挑战</label>
-        </div>
-        <div class="row">
-          <button class="btn sm" id="arenaStart">开始挑战</button>
-          <button class="btn sm danger" id="arenaStop" disabled>停止</button>
-        </div>
-        <div class="info" id="arenaStatus">未开始</div>
+        <button class="btn feature-btn full" id="playPlank">跳一跳</button>
       </div>
 
       <div class="feature-panel" id="plankPanel">
@@ -732,65 +631,6 @@
           <button class="btn" id="plankRun">开始自动跳</button>
         </div>
         <div class="note">先进入游戏「秘境探宝」，再点开始；会自动选力度连续跳。</div>
-      </div>
-
-      <div class="feature-panel" id="farmPanel">
-        <div class="info" id="farmStatus">推荐「自动循环」：自己的菜熟了就回去收+种，没熟就去偷菜施肥</div>
-        <div class="row">
-          <button class="btn sm" id="farmAuto">自动循环</button>
-          <button class="btn sm" id="farmOwn">只收菜</button>
-          <button class="btn sm" id="farmVisit">只偷菜+施肥</button>
-          <button class="btn sm danger" id="farmStop">停止</button>
-        </div>
-        <div class="note">自动循环会自己切换个人农场/好友农场；每日次数用完只等自己的菜。</div>
-        <div class="info" id="farmLog"></div>
-      </div>
-
-      <div class="feature-panel" id="talismanPanel">
-        <div class="info">护符升级：下一步实现。</div>
-      </div>
-
-      <div class="feature-panel" id="guildPanel">
-        <div class="note">
-          说明：战力 100 / 200 / 300 是游戏给未配置队伍下发的占位值（每队默认 100），不是真实战力。
-          工具会显示为「未配置」，并且不计入总战力。
-        </div>
-        <div class="row guild-bar">
-          <span>阵营</span>
-          <select class="num sel" id="gCamp">
-            <option value="0">全部</option>
-            <option value="1">我方</option>
-            <option value="2">敌方</option>
-          </select>
-          <button class="btn sm" id="gQuery">查询</button>
-        </div>
-        <div class="row guild-actions">
-          <button class="btn sm" id="gCopy">复制</button>
-          <button class="btn sm" id="gTeams">读取三队</button>
-        </div>
-        <div class="row guild-actions">
-          <button class="btn sm" id="gExport">全部导出</button>
-          <button class="btn sm" id="gOpen">打开文件</button>
-          <button class="btn sm" id="gShare">分享文件</button>
-          <button class="btn sm" id="gPath">复制路径</button>
-        </div>
-        <div class="row" style="margin-top:0"><span class="muted">导出位置：Download/小太阳脚本（TXT，微信/QQ 可直接打开）</span></div>
-        <div class="info" id="gStatus">点「查询」读取据点成员与战力（每方 1~13 号据点）</div>
-        <div id="gList"></div>
-      </div>
-
-      <div class="feature-panel" id="mazePanel">
-        <div class="note">
-          说明：只读取当前公会迷宫首领的血量、抗暴击、抗暴伤、命中和全部属性，不会发起挑战。
-          选中本面板后会自动等待；进入首领战斗约 2 秒内自动记录。
-        </div>
-        <div class="row">
-          <button class="btn sm" id="mQuery">查询首领</button>
-          <button class="btn sm" id="mCopy">复制</button>
-        </div>
-        <div class="info" id="mStatus">进入公会迷宫首领战斗后点「查询首领」</div>
-        <div class="info" id="mSummary">尚未查询</div>
-        <div id="mList"></div>
       </div>
     </div>
 
@@ -815,7 +655,6 @@
   <script src="js/instructions.js"></script>
   <script src="js/sync_presets.js"></script>
   <script src="js/gacha.js"></script>
-  <script src="js/license.js"></script>
   <script src="js/app.js"></script>
   <script>
     (function () {
