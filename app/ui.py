@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import os
 import json
@@ -235,6 +236,9 @@ class AppUI:
         self._apply_window_icon()
 
         self.config: Dict[str, Any] = load_config()
+        # 配置写盘放到后台线程，避免点开关按钮时同步等磁盘/杀毒软件
+        self._save_config_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        threading.Thread(target=self._config_saver_loop, daemon=True).start()
         # 后台线程只往队列里丢日志，由 UI 线程统一写进日志框（跨线程操作 Tk 会卡死/丢日志）
         self._log_queue: "queue.Queue[str]" = queue.Queue()
         assist_cfg = normalize_assist(self.config.get("assist"))
@@ -1121,7 +1125,7 @@ class AppUI:
                 ui = {}
             ui["bg_image"] = target
             self.config["ui"] = ui
-            save_config(self.config)
+            self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
         self._home_bg_key = None
@@ -1159,7 +1163,7 @@ class AppUI:
             else:
                 ui.pop("bg_image", None)
             self.config["ui"] = ui
-            save_config(self.config)
+            self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
         self._home_bg_key = None
@@ -1175,7 +1179,7 @@ class AppUI:
             if isinstance(ui, dict):
                 ui.pop("bg_image", None)
                 self.config["ui"] = ui
-                save_config(self.config)
+                self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
         self._home_bg_key = None
@@ -1629,7 +1633,7 @@ class AppUI:
         self.assist_theme = "day" if self.assist_theme == "night" else "night"
         try:
             self.config["assist_theme"] = self.assist_theme
-            save_config(self.config)
+            self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
         self._apply_assist_theme()
@@ -2851,7 +2855,7 @@ class AppUI:
             assist_cfg["arena_gap"] = gap
             assist_cfg["arena_native"] = native
             self.config["assist"] = assist_cfg
-            save_config(self.config)
+            self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
         payload = json.dumps({
@@ -3755,7 +3759,7 @@ class AppUI:
             return
         self.config["commands_text"] = content
         try:
-            save_config(self.config)
+            self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
         self.cmd_text.tag_remove("run", "1.0", tk.END)
@@ -4027,7 +4031,7 @@ class AppUI:
             if remember.get():
                 self.config["game_open_mode"] = mode
                 try:
-                    save_config(self.config)
+                    self._save_config_async()
                 except Exception:  # noqa: BLE001
                     pass
             dialog.destroy()
@@ -4867,7 +4871,7 @@ class AppUI:
                 assist_cfg = normalize_assist(self.config.get("assist"))
                 assist_cfg["mob_enabled" if feature == "mob" else "boss_enabled"] = not enabled and seconds > 0
                 self.config["assist"] = assist_cfg
-                save_config(self.config)
+                self._save_config_async()
             except Exception:  # noqa: BLE001
                 pass
             if enabled or seconds <= 0:
@@ -4896,7 +4900,7 @@ class AppUI:
                 assist_cfg = normalize_assist(self.config.get("assist"))
                 assist_cfg["red_interval_ms"] = red_ms
                 self.config["assist"] = assist_cfg
-                save_config(self.config)
+                self._save_config_async()
             except Exception:  # noqa: BLE001
                 pass
         enabled = bool((state.get(feature) or {}).get("enabled"))
@@ -4986,7 +4990,7 @@ class AppUI:
             assist_cfg["revive_mode"] = "tp"
             assist_cfg["revive_delay"] = 0
             self.config["assist"] = assist_cfg
-            save_config(self.config)
+            self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
         self._revive_btn_pending = time.monotonic() + 1.5
@@ -5494,6 +5498,26 @@ class AppUI:
         self._drain_logs()
         self.root.after(200, self._tick_cursor)
 
+    def _save_config_async(self) -> None:
+        """把当前配置丢给后台线程写盘；连续点击时只保留最后一份。"""
+        try:
+            self._save_config_q.put(copy.deepcopy(self.config))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _config_saver_loop(self) -> None:
+        while True:
+            snapshot = self._save_config_q.get()
+            try:
+                while True:
+                    snapshot = self._save_config_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                save_config(snapshot)
+            except Exception:  # noqa: BLE001
+                pass
+
     def append_log(self, msg: str) -> None:
         """任何线程都可以调用：只入队，由 UI 线程统一写日志框。"""
         self._log_queue.put(str(msg))
@@ -5572,7 +5596,7 @@ class AppUI:
             messagebox.showerror("打开失败", f"无法打开游戏窗口：{exc}")
             return
 
-        save_config(self.config)
+        self._save_config_async()
         # 顺手把辅助运行时接上：进游戏后点开关就能用，不用再点「启动辅助」
         try:
             self.assist.set_names(self._assist_names())
@@ -5710,7 +5734,7 @@ class AppUI:
     def save_all(self) -> None:
         if not self._read_form_into_config():
             return
-        save_config(self.config)
+        self._save_config_async()
         self.append_log("配置已保存")
 
     # ---- 直连抽卡（CDP，调游戏招募接口） ----
@@ -5836,7 +5860,7 @@ class AppUI:
                 self.config["gacha"]["cdp_delay_ms"] = int(delay_ms)
             except Exception:  # noqa: BLE001
                 pass
-            save_config(self.config)
+            self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
 
@@ -5931,7 +5955,7 @@ class AppUI:
         try:
             self.config.setdefault("gacha", {})["cdp_turbo"] = on
             self.config.setdefault("gacha", {})["cdp_delay_ms"] = max(20, delay or 50)
-            save_config(self.config)
+            self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -6156,6 +6180,10 @@ class AppUI:
     def on_close(self) -> None:
         self._disable_click_teleport()
         try:
+            save_config(self.config)  # 退出时同步落盘一次，保证最后的改动不丢
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             if self._cmd_recorder.recording:
                 self._cmd_recorder.stop()
             self.instruction_runner.stop()
@@ -6191,7 +6219,7 @@ class AppUI:
                 pass
         try:
             if self._read_form_into_config():
-                save_config(self.config)
+                self._save_config_async()
         except Exception:  # noqa: BLE001
             pass
         try:
