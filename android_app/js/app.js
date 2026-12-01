@@ -92,7 +92,7 @@
     }
   }
 
-  function needLicense(name, next) {
+  function withAccess(name, next) {
     if (typeof next === "function") next();
   }
 
@@ -1477,7 +1477,7 @@
       } catch (e) { /* ignore */ }
     }
     $("fRed").onclick = function () {
-      needLicense("地图 / 红包", function () {
+      withAccess("地图 / 红包", function () {
         var el = $("redMs");
         var ms = 20;
         try { ms = parseInt(el && el.value, 10) || 20; } catch (e) { ms = 20; }
@@ -1489,7 +1489,7 @@
       });
     };
     $("fRevive").onclick = function () {
-      needLicense("复活 / 闪现", function () {
+      withAccess("复活 / 闪现", function () {
         var on = !!(state && state.revive && state.revive.enabled);
         revivePendingUntil = Date.now() + 1500;
         send("revive", on ? 0 : { mode: "tp", delay: 0 });
@@ -1502,7 +1502,7 @@
       });
     };
     $("fReviveNow").onclick = function () {
-      needLicense("复活 / 闪现", function () {
+      withAccess("复活 / 闪现", function () {
         send("reviveNow", 1);
         flashRevive("手动复活成功");
       });
@@ -1511,11 +1511,11 @@
     $("fBoss").onclick = function () { toggle("boss"); };
     var refreshMonstersBtn = $("fRefreshMonsters");
     if (refreshMonstersBtn) refreshMonstersBtn.onclick = function () {
-      needLicense("复活 / 闪现", refreshMonsterList);
+      withAccess("复活 / 闪现", refreshMonsterList);
     };
     var blinkGoBtn = $("fBlinkGo");
     if (blinkGoBtn) blinkGoBtn.onclick = function () {
-      needLicense("复活 / 闪现", blinkSelected);
+      withAccess("复活 / 闪现", blinkSelected);
     };
     var blinkFilter = $("blinkFilter");
     if (blinkFilter) blinkFilter.onchange = refreshMonsterList;
@@ -1523,11 +1523,11 @@
     if (clickTpCheck) clickTpCheck.onchange = function () { setClickTp(!!clickTpCheck.checked); };
     var playPlankBtn = $("playPlank");
     if (playPlankBtn) playPlankBtn.onclick = function () {
-      needLicense("跳一跳", function () { showFeature("plank"); });
+      withAccess("跳一跳", function () { showFeature("plank"); });
     };
     var plankRunBtn = $("plankRun");
     if (plankRunBtn) plankRunBtn.onclick = function () {
-      needLicense("跳一跳", togglePlank);
+      withAccess("跳一跳", togglePlank);
     };
     var homeVer = $("homeVer");
     if (homeVer) {
@@ -1537,13 +1537,13 @@
     }
 
     $("fMob").onclick = function () {
-      needLicense("地图 / 红包", function () {
+      withAccess("地图 / 红包", function () {
         var on = !!(state && state.mob && state.mob.enabled);
         send("mob", on ? 0 : numVal("mobSec", 1));
       });
     };
     $("fBoss").onclick = function () {
-      needLicense("地图 / 红包", function () {
+      withAccess("地图 / 红包", function () {
         var on = !!(state && state.boss && state.boss.enabled);
         send("boss", on ? 0 : numVal("bossSec", 3));
       });
@@ -2006,13 +2006,13 @@
             if (pair[0] === "catGacha") gachaStats();
           }
         };
-        if (pair[0] === "catMap") needLicense("地图 / 红包", run);
-        else if (pair[0] === "catRevive") needLicense("复活 / 闪现", run);
+        if (pair[0] === "catMap") withAccess("地图 / 红包", run);
+        else if (pair[0] === "catRevive") withAccess("复活 / 闪现", run);
         else run();
       };
     });
     $("fClear").onclick = function () {
-      needLicense("复活 / 闪现", function () { send("clearStuck", 1); flashRevive("清除成功"); });
+      withAccess("复活 / 闪现", function () { send("clearStuck", 1); flashRevive("清除成功"); });
     };
     $("btnListBack").onclick = function () { showPage("pageFunc"); };
     var listRefreshBtn = $("btnListRefresh");
