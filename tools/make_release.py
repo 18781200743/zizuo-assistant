@@ -153,12 +153,6 @@ def make_portable_zip() -> Path:
         else:
             shutil.copy2(src, stage / name)
 
-    # 模板图（英雄+按钮）——和模板文件一样发给别人就能用
-    for folder in ("人物图片", "templates"):
-        src = ROOT / folder
-        if src.exists():
-            _copy_tree(src, stage / folder, set())
-
     # 空存档目录（不带你的登录态/个人存档）
     (stage / "saves").mkdir(exist_ok=True)
     (stage / "saves" / ".gitkeep").write_text("", encoding="utf-8")
@@ -272,16 +266,6 @@ def main() -> None:
         print("\n只检查配置，不打包。")
         return
     DIST.mkdir(exist_ok=True)
-    # 确保本机模板已在项目内
-    hero = ROOT / "人物图片"
-    legacy = Path(r"F:\F\game\人物图片")
-    if legacy.exists():
-        hero.mkdir(exist_ok=True)
-        for f in legacy.iterdir():
-            if f.is_file():
-                shutil.copy2(f, hero / f.name)
-        print(f"[OK] 已同步人物图片 -> {hero}")
-
     only_exe = "--exe" in sys.argv
     only_zip = "--zip" in sys.argv
     z1 = z2 = None

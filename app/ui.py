@@ -25,14 +25,7 @@ from .config_store import (
     normalize_assist,
     save_config,
 )
-from .gacha_store import (
-    CARD_CATALOG,
-    list_available_card_templates,
-    list_ui_template_status,
-    normalize_gacha,
-    refresh_card_catalog,
-    ui_dir,
-)
+from .gacha_store import normalize_gacha
 from .game_window import (
     GAME_WINDOW_TITLE,
     SIZE_PRESETS,
@@ -275,7 +268,6 @@ class AppUI:
             self.root.after(150, self._pump_cmd_events)
         except tk.TclError:
             pass
-        self.refresh_gacha_templates()
         self.bind_hotkeys()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         # 开界面就自动接上游戏窗（参考工具那样：不用点「启动辅助」）
@@ -603,7 +595,6 @@ class AppUI:
         self.width_var = tk.StringVar(value=str(self.config.get("game_width", 390)))
         self.height_var = tk.StringVar(value=str(self.config.get("game_height", 844)))
         self.preset_var = tk.StringVar(value="常见 390x844")
-        self.threshold_var = tk.StringVar(value=str(self.config.get("match_threshold", 0.85)))
         self.interval_var = tk.StringVar(value=str(self.config.get("loop_interval_ms", 800)))
 
         # 开发用的窗口标题/尺寸行不再显示（首页已有「打开游戏窗口」）
@@ -772,7 +763,6 @@ class AppUI:
         ttk.Button(nav, text="辅助工具", command=lambda: self._switch_mode("assist")).pack(side=tk.RIGHT)
 
         gacha = normalize_gacha(self.config.get("gacha"))
-        enabled = set(gacha.get("enabled_cards") or [])
 
         # ---------- 变量 ----------
         self.gacha_cdp_targets_var = tk.StringVar(value=str(gacha.get("cdp_targets", "")))
@@ -979,20 +969,7 @@ class AppUI:
         self._gacha_running = False
         self._gacha_start_ts = None
 
-        # 旧版「截图识别抽卡」参数只保留变量
-        self.card_template_labels: Dict[str, tk.Label] = {}
-        self.card_vars: Dict[str, tk.BooleanVar] = {
-            name: tk.BooleanVar(value=name in enabled) for name in CARD_CATALOG
-        }
-        self.ui_status_var = tk.StringVar(value="")
-        self.gacha_max_var = tk.StringVar(value=str(gacha.get("max_draws", 0)))
-        self.gacha_settle_var = tk.StringVar(value=str(gacha.get("settle_ms", 2800)))
-        self.gacha_threshold_var = tk.StringVar(value=str(gacha.get("match_threshold", 0.82)))
-        self.gacha_nohit_var = tk.StringVar(value="正常抽卡")
-        self.gacha_stop_on_hit_var = tk.BooleanVar(value=bool(gacha.get("stop_on_hit", False)))
-        self.gacha_use_gem_var = tk.BooleanVar(value=bool(gacha.get("use_green_gem", False)))
-        self.gacha_use_max_var = tk.BooleanVar(value=bool(gacha.get("use_max_button", True)))
-        self.gacha_slot_var = tk.StringVar(value=f"存档{int(gacha.get('slot', 1))}")
+        self.card_vars: Dict[str, tk.BooleanVar] = {}
 
         self.reload_gacha_heroes()
 
@@ -3936,62 +3913,6 @@ class AppUI:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _rebuild_card_checks(self, enabled: set[str] | None = None) -> None:
-        from . import gacha_store
-
-        if not hasattr(self, "_cards_frame"):
-            return
-        catalog = refresh_card_catalog()
-        gacha_store.CARD_CATALOG = catalog
-        if enabled is None:
-            enabled = {n for n, v in self.card_vars.items() if v.get()}
-        for child in self._cards_frame.winfo_children():
-            child.destroy()
-        self.card_vars.clear()
-        self.card_template_labels.clear()
-        cols = 4
-        for i, name in enumerate(catalog):
-            cell = ttk.Frame(self._cards_frame)
-            cell.grid(row=i // cols, column=i % cols, sticky=tk.W, padx=8, pady=4)
-            var = tk.BooleanVar(value=name in enabled)
-            self.card_vars[name] = var
-            ttk.Checkbutton(cell, text=name, variable=var).pack(side=tk.LEFT)
-            mark = tk.Label(cell, text="", font=("", 8))
-            mark.pack(side=tk.LEFT, padx=2)
-            self.card_template_labels[name] = mark
-
-    def refresh_gacha_templates(self) -> None:
-        enabled = {n for n, v in self.card_vars.items() if v.get()}
-        self._rebuild_card_checks(enabled)
-        available = list_available_card_templates()
-        for name, label in self.card_template_labels.items():
-            if name in available:
-                label.configure(text="有图", foreground="#0a7a2f")
-            else:
-                label.configure(text="无模板", foreground="#a33")
-        ui_status = list_ui_template_status()
-        label_map = {
-            "recruit_coin": "金币招募",
-            "recruit_gem": "绿砖",
-            "max": "最大",
-            "refresh": "刷新",
-            "abandon": "放弃",
-        }
-        parts = []
-        for key, path in ui_status.items():
-            label = label_map.get(key, key)
-            parts.append(f"{label}:{'有' if path else '缺'}")
-        self.ui_status_var.set(
-            f"图片目录 {ui_dir()} → 英雄 "
-            + "、".join(refresh_card_catalog())
-            + "  |  按钮 "
-            + "  ".join(parts)
-        )
-        self.append_log(
-            f"英雄模板 {len(available)}/{len(refresh_card_catalog())}；UI "
-            + "，".join(parts)
-        )
-
     def _tick_cursor(self) -> None:
         self._drain_logs()
         self.root.after(200, self._tick_cursor)
@@ -4170,40 +4091,6 @@ class AppUI:
         webbrowser.open(url)
         self.append_log(f"已用系统浏览器打开: {url}")
 
-    def _read_gacha_into_config(self) -> bool:
-        try:
-            slot_text = self.gacha_slot_var.get().strip().replace("存档", "")
-            slot = int(slot_text or "1")
-            max_draws = int(self.gacha_max_var.get().strip() or "0")
-            settle_ms = int(self.gacha_settle_var.get().strip() or "2800")
-            threshold = float(self.gacha_threshold_var.get().strip() or "0.82")
-        except ValueError:
-            messagebox.showerror("参数错误", "抽卡参数格式不对")
-            return False
-        enabled = [name for name, var in self.card_vars.items() if var.get()]
-        gacha_cfg = normalize_gacha(
-            {
-                "enabled_cards": enabled,
-                "slot": slot,
-                "max_draws": max_draws,
-                "settle_ms": settle_ms,
-                "match_threshold": threshold,
-                "no_hit_action": self.gacha_nohit_var.get().strip() or "正常抽卡",
-                "use_green_gem": bool(self.gacha_use_gem_var.get()),
-                "use_max_button": bool(self.gacha_use_max_var.get()),
-                "stop_on_hit": bool(self.gacha_stop_on_hit_var.get()),
-            }
-        )
-        try:
-            gacha_cfg["cdp_turbo"] = bool(self.gacha_turbo_var.get())
-            gacha_cfg["cdp_delay_ms"] = max(
-                20, int(self.gacha_cdp_delay_var.get().strip() or "1200")
-            )
-        except (AttributeError, TypeError, ValueError):
-            pass
-        self.config["gacha"] = gacha_cfg
-        return True
-
     def _read_form_into_config(self) -> bool:
         try:
             self.config["target_window_title"] = self.window_var.get().strip()
@@ -4227,7 +4114,7 @@ class AppUI:
             messagebox.showerror("参数错误", "阈值、间隔或宽高格式不对")
             return False
         self._read_assist_into_config()
-        return self._read_gacha_into_config()
+        return True
 
     def save_all(self) -> None:
         if not self._read_form_into_config():

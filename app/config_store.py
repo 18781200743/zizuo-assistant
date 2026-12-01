@@ -171,10 +171,7 @@ def config_path() -> Path:
     return project_root() / "config.json"
 
 
-def templates_dir() -> Path:
-    path = project_root() / "templates"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+
 
 
 def load_config() -> Dict[str, Any]:
