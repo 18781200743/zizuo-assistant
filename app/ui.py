@@ -1968,8 +1968,10 @@ class AppUI:
         self.assist_mob_btn = ttk.Button(refresh, text="开启", width=10, command=lambda: self.toggle_assist("mob"))
         self.assist_mob_btn.grid(row=0, column=3, padx=(6, 4))
         self.assist_mob_status = tk.StringVar(value="待接入")
+        # 小怪/BOSS 只保留一行总状态；详细原因写进变量用于排查，不再单独占一行
+        self.assist_map_summary = tk.StringVar(value="地图刷新：未开启")
         ttk.Label(
-            refresh, textvariable=self.assist_mob_status, foreground="#9fb0c9",
+            refresh, textvariable=self.assist_map_summary, foreground="#9fb0c9",
             wraplength=420, justify=tk.LEFT,
         ).grid(row=1, column=0, columnspan=5, sticky=tk.W, pady=(2, 0))
 
@@ -1980,10 +1982,6 @@ class AppUI:
         self.assist_boss_btn = ttk.Button(refresh, text="开启", width=10, command=lambda: self.toggle_assist("boss"))
         self.assist_boss_btn.grid(row=2, column=3, padx=(6, 4), pady=(6, 0))
         self.assist_boss_status = tk.StringVar(value="待接入")
-        ttk.Label(
-            refresh, textvariable=self.assist_boss_status, foreground="#9fb0c9",
-            wraplength=420, justify=tk.LEFT,
-        ).grid(row=3, column=0, columnspan=5, sticky=tk.W, pady=(2, 0))
         self.assist_gold_var = tk.StringVar(value="BOSS 金币 0")
         ttk.Label(refresh, textvariable=self.assist_gold_var, foreground="#fbbf24").grid(
             row=5, column=0, columnspan=2, sticky=tk.W, pady=(6, 0)
@@ -5760,6 +5758,26 @@ class AppUI:
         self.assist_shield_status.set(str((combat.get("shield") or {}).get("reason") or ("需要版本映射" if gap else "尚未开启")))
         self.assist_cooldown_status.set(str(cooldown.get("reason") or ("需要版本映射" if gap else "尚未开启")))
         self.assist_boss_status.set(str(boss.get("reason") or "待接入"))
+        # 只展示一行总状态：异常/重试优先，其次显示已开启的监控项
+        alert = ""
+        for item in (mob, boss):
+            reason = str(item.get("reason") or "")
+            if any(key in reason for key in ("失败", "异常", "拒绝", "没生效", "超时")):
+                alert = reason
+                break
+        if alert:
+            summary = alert
+        else:
+            running = []
+            if mob.get("enabled"):
+                running.append("小怪 %s 秒" % (mob.get("seconds", 1),))
+            if boss.get("enabled"):
+                running.append("BOSS %s 秒" % (boss.get("seconds", 3),))
+            summary = (
+                "地图刷新：" + " · ".join(running) + " 监控中"
+                if running else "地图刷新：未开启"
+            )
+        self.assist_map_summary.set(summary)
         self.assist_red_status.set(str(red.get("reason") or ("需要版本映射" if gap else "尚未开启")))
         self.assist_wish_status.set(str(wish.get("reason") or "待接入"))
         if time.monotonic() >= getattr(self, "_revive_btn_pending", 0.0):
