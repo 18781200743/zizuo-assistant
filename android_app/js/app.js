@@ -30,8 +30,6 @@
   var mazeTimer = null;
   var mazeLastStamp = "";
   var mazeLast = null;
-  var autoChestTimer = null;
-  var autoChestOn = false;
   var clickTpOn = false;
   var rpcSeq = 0;
 
@@ -491,13 +489,6 @@
     setOn("fShield", (combat.shield || {}).enabled, "开启");
     setOn("fCd", (combat.cooldown || {}).enabled, "开启");
     setOn("fVision", (combat.vision || {}).enabled, "应用");
-
-    var wish = state.wish || {};
-    var wishBtn = $("fWish");
-    if (wishBtn) {
-      wishBtn.classList.toggle("on", !!wish.enabled);
-      wishBtn.textContent = wish.enabled ? "关闭" : "开启";
-    }
 
     var bits = [];
     if (red.reason) bits.push("红包：" + red.reason);
@@ -2188,43 +2179,6 @@
     });
   }
 
-  function stopAutoChest() {
-    autoChestOn = false;
-    if (autoChestTimer) { clearInterval(autoChestTimer); autoChestTimer = null; }
-    var btn = $("fAutoChest");
-    if (btn) {
-      btn.classList.remove("on");
-      btn.textContent = "开启";
-    }
-  }
-
-  function toggleAutoChest() {
-    if (autoChestOn) {
-      stopAutoChest();
-      setInfo("自动宝箱已关闭");
-      return;
-    }
-    loadRunnerSource(function () {
-      injectRunner();
-      autoChestOn = true;
-      var btn = $("fAutoChest");
-      if (btn) {
-        btn.classList.add("on");
-        btn.textContent = "关闭";
-      }
-      setInfo("自动宝箱已开启：每 8 秒检查一次");
-      var tick = function () {
-        if (!autoChestOn) return;
-        gameRpcJson("runStatus", {}, function (snap) {
-          if (!autoChestOn || !snap || snap.running) return;
-          gameRpcJson("runStart", { payload: "开宝箱()" }, function () { /* 结果由下次状态检查处理 */ });
-        });
-      };
-      tick();
-      autoChestTimer = setInterval(tick, 8000);
-    });
-  }
-
   function bind() {
     $("btnOpen").onclick = function () { openGame(); };
     $("btnFunc").onclick = function () { backToApp(); showPage("pageFunc"); };
@@ -2309,10 +2263,6 @@
     if (blinkFilter) blinkFilter.onchange = refreshMonsterList;
     var clickTpCheck = $("blinkClickTp");
     if (clickTpCheck) clickTpCheck.onchange = function () { setClickTp(!!clickTpCheck.checked); };
-    var autoChestBtn = $("fAutoChest");
-    if (autoChestBtn) autoChestBtn.onclick = function () {
-      needLicense("地图 / 红包", toggleAutoChest);
-    };
     var playDailyBtn = $("playDaily");
     if (playDailyBtn) playDailyBtn.onclick = function () { showFeature("daily"); };
     var playArenaBtn = $("playArena");
@@ -2399,11 +2349,6 @@
         send("boss", on ? 0 : numVal("bossSec", 3));
       });
     };
-    var wishBtn = $("fWish");
-    if (wishBtn) wishBtn.onclick = function () {
-      needLicense("地图 / 红包", function () { toggle("wish"); });
-    };
-
     var reBtn = $("btnReconnect");
     if (reBtn) reBtn.onclick = function () {
       injected = false;
@@ -2414,7 +2359,6 @@
 
     var stopBtn = $("btnStopAll");
     if (stopBtn) stopBtn.onclick = function () {
-      stopAutoChest();
       try {
         evalGame("(window.__zzAssist&&window.__zzAssist.autoJumpStop" +
           "&&window.__zzAssist.autoJumpStop(),'ok')");

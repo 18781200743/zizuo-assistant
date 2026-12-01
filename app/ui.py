@@ -50,7 +50,6 @@ from .instruction_library import (
 )
 from .license import is_super_key, is_valid_key, make_super_key
 from .instruction_runner import InstructionRunner
-from .chest_4758a import run_chest_4758a
 from .commands_store import SLOT_COUNT, load_slots, save_slots, set_slot, slot_label
 from .command_recorder import CommandRecorder
 from .build_info import APP_VERSION, dev_mode
@@ -219,27 +218,6 @@ def _hero_revive_mode(text: Any) -> str:
     return "item"
 
 
-class _AutoChestAdapter:
-    """给 run_chest_4758a 用的最小 runner 适配器。"""
-
-    def __init__(self, bridge_provider, log, stop):
-        self._bridge_provider = bridge_provider
-        self._log = log
-        self._stop = stop
-
-    def _eval(self, js: str) -> Any:
-        bridge = self._bridge_provider()
-        if bridge is None:
-            raise RuntimeError("还没连上游戏窗口")
-        return bridge.eval_js(js)
-
-    def _log_line(self, text: str) -> None:
-        self._log(str(text))
-
-    def _sleep(self, seconds: float) -> None:
-        time.sleep(float(seconds))
-
-
 class AppUI:
     def __init__(self) -> None:
         self.root = tk.Tk()
@@ -265,10 +243,6 @@ class AppUI:
             self.append_log,
             port=int(assist_cfg.get("cdp_port") or 9229),
         )
-        self._auto_chest_stop = threading.Event()
-        self._auto_chest_stop.set()
-        self._auto_chest_thread = None
-        self._auto_chest_q: "queue.Queue[str]" = queue.Queue()
         self.assist.names = {
             "bossKeywords": assist_cfg.get("boss_keywords") or [],
             "bossIds": assist_cfg.get("boss_ids") or [],
@@ -296,7 +270,6 @@ class AppUI:
         self._build()
         try:
             self.root.after(150, self._pump_cmd_events)
-            self.root.after(300, self._pump_auto_chest_log)
         except tk.TclError:
             pass
         self.refresh_gacha_templates()
@@ -1996,18 +1969,6 @@ class AppUI:
             wraplength=200,
         ).grid(row=4, column=1, columnspan=4, sticky=tk.W, padx=(8, 0), pady=(8, 0))
 
-        self.assist_auto_chest_var = tk.BooleanVar(value=False)
-        self.assist_auto_chest_btn = ttk.Checkbutton(
-            refresh, text="自动宝箱", variable=self.assist_auto_chest_var,
-            style="Toolbutton", command=self.toggle_auto_chest,
-        )
-        self.assist_auto_chest_btn.grid(row=6, column=0, sticky=tk.W, pady=(8, 0))
-        self.assist_auto_status = tk.StringVar(value="自动宝箱：定时开 BOSS 掉落宝箱")
-        ttk.Label(
-            refresh, textvariable=self.assist_auto_status, foreground="#9fb0c9",
-            wraplength=420, justify=tk.LEFT,
-        ).grid(row=7, column=0, columnspan=5, sticky=tk.W, pady=(2, 0))
-
         # ---------- 红包 / 祈愿 ----------
         free = ttk.LabelFrame(parent, text="红包 / 祈愿", padding=6)
         free.columnconfigure(4, weight=1)
@@ -2028,19 +1989,11 @@ class AppUI:
             free, text="毫秒（10-1000，越小越快）", foreground="#9fb0c9",
         ).grid(row=2, column=2, columnspan=3, sticky=tk.W, pady=(6, 0))
 
-        ttk.Label(free, text="祈愿领取").grid(row=1, column=0, sticky=tk.W, pady=(6, 0))
-        self.assist_wish_btn = ttk.Button(free, text="开启", width=10, command=lambda: self.toggle_assist("wish"))
-        self.assist_wish_btn.grid(row=1, column=3, padx=(6, 4), pady=(6, 0))
-        self.assist_wish_status = tk.StringVar(value="未检查")
         # 状态单独占一行，避免和按钮挤在一起被截断
         ttk.Label(
             free, textvariable=self.assist_red_status, foreground="#9fb0c9",
             wraplength=430, justify=tk.LEFT,
         ).grid(row=3, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
-        ttk.Label(
-            free, textvariable=self.assist_wish_status, foreground="#9fb0c9",
-            wraplength=430, justify=tk.LEFT,
-        ).grid(row=4, column=0, columnspan=5, sticky=tk.W, pady=(2, 0))
 
         # ---------- 快速复活 ----------
         revive = ttk.LabelFrame(parent, text="快速复活", padding=6)
@@ -4451,60 +4404,6 @@ class AppUI:
         self.assist.reconnect()
         self.append_log("已重新连接游戏窗口：正在重新注入运行时…")
 
-    def _pump_auto_chest_log(self) -> None:
-        while True:
-            try:
-                text = self._auto_chest_q.get_nowait()
-            except queue.Empty:
-                break
-            self.append_log(text)
-        try:
-            self.root.after(300, self._pump_auto_chest_log)
-        except tk.TclError:
-            pass
-
-    def _auto_chest_loop(self) -> None:
-        while not self._auto_chest_stop.is_set():
-            if not self.assist.running:
-                time.sleep(0.5)
-                continue
-            adapter = _AutoChestAdapter(
-                lambda: getattr(self.assist, "bridge", None),
-                self._auto_chest_q.put,
-                self._auto_chest_stop,
-            )
-            try:
-                run_chest_4758a(adapter, 0, "auto")
-            except Exception as exc:  # noqa: BLE001
-                msg = str(exc) or exc.__class__.__name__
-                if "已停止" not in msg:
-                    self._auto_chest_q.put("自动宝箱：" + msg)
-            for _ in range(80):
-                if self._auto_chest_stop.is_set():
-                    break
-                time.sleep(0.1)
-
-    def toggle_auto_chest(self) -> None:
-        on = bool(self.assist_auto_chest_var.get())
-        if on:
-            if not self.assist.running:
-                try:
-                    self.start_assist()
-                except Exception:  # noqa: BLE001
-                    pass
-            self._auto_chest_stop.clear()
-            if self._auto_chest_thread is None or not self._auto_chest_thread.is_alive():
-                self._auto_chest_thread = threading.Thread(
-                    target=self._auto_chest_loop, daemon=True
-                )
-                self._auto_chest_thread.start()
-            self.append_log("自动宝箱：开启（每 8 秒检查一次）")
-            self.assist_auto_status.set("自动宝箱：运行中")
-        else:
-            self._auto_chest_stop.set()
-            self.append_log("自动宝箱：关闭")
-            self.assist_auto_status.set("自动宝箱：已关闭")
-
     @staticmethod
     def _guild_power_text(value: Any) -> str:
         try:
@@ -5280,11 +5179,6 @@ class AppUI:
 
     def stop_assist(self) -> None:
         self._disable_click_teleport()
-        try:
-            self.assist_auto_chest_var.set(False)
-            self._auto_chest_stop.set()
-        except Exception:  # noqa: BLE001
-            pass
         self.assist.stop()
         self.append_log("游戏辅助已停止（页面里的开关状态会在下次连接时恢复）")
 
@@ -5347,15 +5241,12 @@ class AppUI:
                 pass
         enabled = bool((state.get(feature) or {}).get("enabled"))
         self.assist.set_feature(feature, not enabled)
-        label = {"redPacket": "快速抢红包", "wish": "祈愿领取"}.get(feature, feature)
+        label = {"redPacket": "快速抢红包"}.get(feature, feature)
         if feature == "redPacket":
             self.assist_red_btn.configure(text="关闭" if not enabled else "开启")
             self.assist_red_status.set(
                 ("正在开启（%dms）…" % red_ms) if not enabled else "正在关闭…"
             )
-        elif feature == "wish":
-            self.assist_wish_btn.configure(text="关闭" if not enabled else "开启")
-            self.assist_wish_status.set("正在开启…" if not enabled else "正在关闭…")
         self.append_log(f"已发送：{'关闭' if enabled else '开启'}{label}")
 
     def toggle_combat(self, name: str) -> None:
@@ -5721,7 +5612,6 @@ class AppUI:
         mob = state.get("mob") or {}
         boss = state.get("boss") or {}
         red = state.get("redPacket") or {}
-        wish = state.get("wish") or {}
 
         combat = state.get("combat") or {}
         damage = combat.get("damage") or {}
@@ -5738,7 +5628,7 @@ class AppUI:
         self.assist_blink_status.set(str(blink.get("reason") or "点「刷新怪物」，选中一只再点「过去」"))
 
         for button in (self.assist_mob_btn, self.assist_boss_btn,
-                       self.assist_red_btn, self.assist_wish_btn,
+                       self.assist_red_btn,
                        self.assist_damage_btn, self.assist_shield_btn,
                        self.assist_cooldown_btn,
                        self.assist_revive_btn, self.assist_revive_now_btn,
@@ -5751,7 +5641,6 @@ class AppUI:
         self.assist_shield_btn.configure(text="关闭" if (combat.get("shield") or {}).get("enabled") else "开启")
         self.assist_cooldown_btn.configure(text="关闭" if cooldown.get("enabled") else "开启")
         self.assist_red_btn.configure(text="关闭" if red.get("enabled") else "开启")
-        self.assist_wish_btn.configure(text="关闭" if wish.get("enabled") else "开启")
 
         self.assist_mob_status.set(str(mob.get("reason") or "待接入"))
         self.assist_damage_status.set(str(damage.get("reason") or ("需要版本映射" if gap else "尚未开启")))
@@ -5779,7 +5668,6 @@ class AppUI:
             )
         self.assist_map_summary.set(summary)
         self.assist_red_status.set(str(red.get("reason") or ("需要版本映射" if gap else "尚未开启")))
-        self.assist_wish_status.set(str(wish.get("reason") or "待接入"))
         if time.monotonic() >= getattr(self, "_revive_btn_pending", 0.0):
             self.assist_revive_btn.configure(
                 text="关闭" if revive.get("enabled") else "快速复活"
@@ -5789,11 +5677,6 @@ class AppUI:
         self.assist_green_var.set(f"已领 {green} 个红包 · {green_gem} 绿钻")
         build = str(state.get("build") or "")
         self.assist_gold_var.set(f"BOSS 金币 {gold}" + (f"（版本 {build}）" if build else ""))
-
-        # 未解锁祈愿时按钮置灰，和原工具一致
-        if not gap:
-            unlocked = wish.get("available") is not False or bool(wish.get("enabled"))
-            self.assist_wish_btn.configure(state=tk.NORMAL if unlocked else tk.DISABLED)
 
     def _tick_assist(self) -> None:
         try:
@@ -6601,11 +6484,6 @@ class AppUI:
 
     def on_close(self) -> None:
         self._disable_click_teleport()
-        try:
-            self.assist_auto_chest_var.set(False)
-            self._auto_chest_stop.set()
-        except Exception:  # noqa: BLE001
-            pass
         try:
             if self._cmd_recorder.recording:
                 self._cmd_recorder.stop()
