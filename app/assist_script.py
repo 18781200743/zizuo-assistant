@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 207
+RUNTIME_VERSION = 208
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 207
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 207;
+  const VERSION = 208;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -787,10 +787,10 @@ RUNTIME_JS = r"""
             svc[ctx.redCfg.onReceive] = svc.__zzOrigRecv;
           }
         } catch (_) { /* ignore */ }
-        try { if (svc.__zzOrigEjim) svc.EJIM = svc.__zzOrigEjim; } catch (_) { /* ignore */ }
+        try { if (svc.__zzOrigSend && ctx.redCfg.send) svc[ctx.redCfg.send] = svc.__zzOrigSend; } catch (_) { /* ignore */ }
       }
       svc.__zzOrigRecv = null;
-      svc.__zzOrigEjim = null;
+      svc.__zzOrigSend = null;
 
       const recv = ctx.redCfg.onReceive;
       if (recv && typeof svc[recv] === 'function') {
@@ -803,7 +803,8 @@ RUNTIME_JS = r"""
             const direct = redExtractFromEvent(args);
             if (direct) {
               const id = packetId(direct);
-              if (id && state.red.seen[id] === undefined) {
+              // 页面里可能还挂着上一套运行时的监听；关闭后不再抢包，避免重复领取。
+              if (state.red.enabled && id && state.red.seen[id] === undefined) {
                 let claimable = false;
                 try {
                   const codes = state.ctx.map.statusCodes || {};
@@ -820,23 +821,42 @@ RUNTIME_JS = r"""
           } catch (_) { /* ignore */ }
           return result;
         };
+
+        // 事件总线在服务初始化时就把 this.PNZP 的函数引用存起来了，之后替换
+        // svc[onReceive] 不会被调用（只能靠 20ms 轮询，人一多就抢不过）。
+        // 这里重跑一次服务自己的注册方法，把包装后的处理函数重新挂到事件总线。
+        try {
+          const register = ctx.redCfg.register;
+          const onDetail = ctx.redCfg.onDetail;
+          if (register && typeof svc[register] === 'function') {
+            const origDetail = onDetail ? svc[onDetail] : null;
+            if (onDetail) svc[onDetail] = function () {};
+            try { svc[register](svc); } finally {
+              if (onDetail && origDetail) svc[onDetail] = origDetail;
+            }
+          }
+        } catch (_) { /* 注册失败仍然有轮询兜底 */ }
       }
 
-      if (typeof svc.EJIM === 'function') {
-        const origEjim = svc.EJIM;
-        svc.__zzOrigEjim = origEjim;
-        svc.EJIM = function (request) {
-          const promise = origEjim.apply(this, arguments);
+      const send = ctx.redCfg.send;
+      if (send && typeof svc[send] === 'function') {
+        const origSend = svc[send];
+        svc.__zzOrigSend = origSend;
+        svc[send] = function (request) {
+          const promise = origSend.apply(this, arguments);
           try {
+            const fields = ctx.redCfg.fields || {};
+            const respCfg = ctx.redCfg.response || {};
             // 领取请求是带「红包编号/频道/类型」的请求；详情请求没有类型字段，排除掉
             if (promise && typeof promise.then === 'function'
-              && request && request.FDUU !== undefined
-              && request.JFFB !== undefined) {
+              && request && request[fields.id] !== undefined
+              && request[fields.type] !== undefined) {
               promise.then(resp => {
-                const code = resp && resp.ZMCL ? Number(resp.ZMCL.TCFK) : null;
+                const wrap = resp && respCfg.wrapper ? resp[respCfg.wrapper] : null;
+                const code = wrap && respCfg.code ? Number(wrap[respCfg.code]) : null;
                 if (code !== null && code !== 0) {
                   state.red.lastCode = code;
-                  state.red.lastFailId = String(request.FDUU);
+                  state.red.lastFailId = String(request[fields.id]);
                   state.red.failReason = '领取失败：服务器返回 ' + code;
                 } else {
                   creditFromClaimResponse(request, resp);

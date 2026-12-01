@@ -514,6 +514,13 @@
           "claimSelf": "ACHI",
           "claimPlayer": "GZZR",
           "selfId": "GZZR"
+        },
+        "send": "EJIM",
+        "register": "OLJH",
+        "onDetail": "AMAG",
+        "response": {
+          "wrapper": "ZMCL",
+          "code": "TCFK"
         }
       },
       "chat": {
@@ -1336,6 +1343,13 @@
           "claimSelf": "PISQ",
           "claimPlayer": "XCMW",
           "selfId": "XCMW"
+        },
+        "send": "HSFF",
+        "register": "CCMV",
+        "onDetail": "PTNP",
+        "response": {
+          "wrapper": "HONC",
+          "code": "YEFP"
         }
       },
       "chat": {
