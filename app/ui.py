@@ -645,7 +645,7 @@ class AppUI:
         self._page_license = tk.Frame(self._content, bg="#f5f6fa")
         self._scroll_canvases: Dict[str, tk.Canvas] = {}
         # 存档脚本功能暂时隐藏（后续重写），页面仍构建但默认不显示
-        self._build_gacha_tab(self._make_scroll(self._page_gacha, "gacha"))
+        self._build_gacha_tab(self._make_scroll(self._page_gacha, "gacha", fit_width=True))
         self._page_assist.configure(style="Dark.TFrame")
         self._build_assist_tab(
             self._make_scroll(self._page_assist, "assist", bg=self.DARK_PAGE)
@@ -719,7 +719,8 @@ class AppUI:
                 pass
 
     def _make_scroll(
-        self, parent: ttk.Frame, key: str, bg: str = "#ffffff", frame_style: str = ""
+        self, parent: ttk.Frame, key: str, bg: str = "#ffffff", frame_style: str = "",
+        fit_width: bool = False,
     ) -> ttk.Frame:
         """给页面套一个可滚动容器，返回里面真正放内容的 frame。"""
         canvas = tk.Canvas(parent, highlightthickness=0, bd=0, bg=bg)
@@ -731,7 +732,10 @@ class AppUI:
 
         def _sync(_e=None):
             canvas.configure(scrollregion=canvas.bbox("all"))
-            width = max(canvas.winfo_width(), inner.winfo_reqwidth())
+            # fit_width：内容永远跟窗口同宽（抽卡页在 Mac 上字号偏宽时，
+            # 否则整页会被撑宽，右边按钮直接跑到窗口外）。
+            width = canvas.winfo_width() if fit_width else max(
+                canvas.winfo_width(), inner.winfo_reqwidth())
             canvas.itemconfigure(win, width=width)
             # 内容比窗口矮时铺满，避免底部留一大片空白
             height = max(inner.winfo_reqheight(), canvas.winfo_height())
@@ -745,7 +749,8 @@ class AppUI:
                         sb.pack(side=tk.RIGHT, fill=tk.Y)
                     else:
                         sb.pack_forget()
-                need_h = inner.winfo_reqwidth() > canvas.winfo_width() + 1
+                need_h = (not fit_width) and (
+                    inner.winfo_reqwidth() > canvas.winfo_width() + 1)
                 if need_h != shown["h"]:
                     shown["h"] = need_h
                     if need_h:
@@ -842,25 +847,28 @@ class AppUI:
             highlightthickness=1, insertbackground="#111827",
         ).pack(side=tk.LEFT, padx=(6, 4), ipady=3)
         tk.Label(row_a, text="0 为无限", bg=card_bg, fg=sub).pack(side=tk.LEFT)
-        tk.Label(row_a, text="绿钻消耗", bg=card_bg, fg="#374151").pack(side=tk.LEFT, padx=(16, 0))
+
+        # Mac 字体偏宽，设置项拆成多行，避免整行超出窗口宽度
+        row_b = tk.Frame(cfg_card, bg=card_bg)
+        row_b.pack(fill=tk.X, padx=10, pady=(0, 6))
+        tk.Label(row_b, text="绿钻消耗", bg=card_bg, fg="#374151").pack(side=tk.LEFT)
         tk.Entry(
-            row_a, textvariable=self.gacha_cdp_green_var, width=5, justify="center",
+            row_b, textvariable=self.gacha_cdp_green_var, width=5, justify="center",
             relief=tk.FLAT, bg="#ffffff", fg="#111827", highlightbackground=line,
             highlightthickness=1, insertbackground="#111827",
         ).pack(side=tk.LEFT, padx=(6, 4), ipady=3)
-        tk.Label(row_a, text="0 为不花", bg=card_bg, fg=sub).pack(side=tk.LEFT)
-        row_a.pack_configure(pady=(10, 10))
+        tk.Label(row_b, text="0 为不花", bg=card_bg, fg=sub).pack(side=tk.LEFT)
 
-        row_b = tk.Frame(cfg_card, bg=card_bg)
-        row_b.pack(fill=tk.X, padx=10, pady=(0, 10))
-        tk.Label(row_b, text="每次间隔", bg=card_bg, fg="#374151").pack(side=tk.LEFT)
+        row_c = tk.Frame(cfg_card, bg=card_bg)
+        row_c.pack(fill=tk.X, padx=10, pady=(0, 10))
+        tk.Label(row_c, text="每次间隔", bg=card_bg, fg="#374151").pack(side=tk.LEFT)
         tk.Entry(
-            row_b, textvariable=self.gacha_cdp_delay_var, width=6, justify="center",
+            row_c, textvariable=self.gacha_cdp_delay_var, width=6, justify="center",
             relief=tk.FLAT, bg="#ffffff", fg="#111827", highlightbackground=line,
             highlightthickness=1, insertbackground="#111827",
         ).pack(side=tk.LEFT, padx=(6, 4), ipady=3)
         tk.Label(
-            row_b, text="毫秒（普通最低 300，极速最低 20）", bg=card_bg, fg=sub,
+            row_c, text="毫秒（普通最低 300，极速最低 20）", bg=card_bg, fg=sub,
         ).pack(side=tk.LEFT)
 
 
@@ -869,7 +877,7 @@ class AppUI:
         stat_card.pack(fill=tk.X, pady=(0, 8))
 
         stat_left = tk.Frame(stat_card, bg=card_bg)
-        stat_left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=10, pady=8)
+        stat_left.pack(fill=tk.X, padx=10, pady=(8, 4))
         self.gacha_stat_draws_var = tk.StringVar(value="0")
         self.gacha_stat_red_var = tk.StringVar(value="0")
         self.gacha_stat_cost_var = tk.StringVar(value="0")
@@ -896,8 +904,9 @@ class AppUI:
             font=("Microsoft YaHei UI", 10, "bold"),
         ).grid(row=2, column=1, sticky="w", padx=(4, 0))
 
+        # 按钮单独一行，避免 Mac 上被统计区挤到窗口外
         btns = tk.Frame(stat_card, bg=card_bg)
-        btns.pack(side=tk.RIGHT, padx=10, pady=8)
+        btns.pack(fill=tk.X, padx=10, pady=(0, 8))
         tk.Button(
             btns, text="清空", command=self.clear_gacha_stats, relief=tk.FLAT, bd=0,
             bg="#e9edf2", fg="#374151", activebackground="#dfe4ea",
@@ -920,10 +929,7 @@ class AppUI:
         # 状态 + 名单按钮同一行，省高度
         line2 = tk.Frame(parent, bg=page_bg)
         line2.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(
-            line2, textvariable=self.gacha_cdp_status, bg=page_bg, fg="#555",
-            anchor="w", justify=tk.LEFT,
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        # 先给右侧按钮留位置，再让状态文字吃剩余宽度（否则窄窗口按钮会被挤掉）
         for text, cmd in (
             ("重载", self.reload_gacha_heroes),
             ("全不选", lambda: self._set_all_heroes(False)),
@@ -934,18 +940,22 @@ class AppUI:
                 bg="#eef1f6", fg="#374151", activebackground="#e2e8f0",
                 font=("Microsoft YaHei UI", 8), padx=8, pady=2, cursor="hand2",
             ).pack(side=tk.RIGHT, padx=(4, 0))
+        tk.Label(
+            line2, textvariable=self.gacha_cdp_status, bg=page_bg, fg="#555",
+            anchor="w", justify=tk.LEFT,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # ---------- 英雄列表 ----------
         head2 = tk.Frame(parent, bg=page_bg)
         head2.pack(fill=tk.X)
         self.gacha_hero_count = tk.StringVar(value="最大倍数招募（已选 0）")
         tk.Label(
+            head2, text="出现 / 中 / 碎片（红=品级6+）", bg=page_bg, fg=sub
+        ).pack(side=tk.RIGHT)
+        tk.Label(
             head2, textvariable=self.gacha_hero_count, bg=page_bg, fg="#111827",
             font=("Microsoft YaHei UI", 10, "bold"),
         ).pack(side=tk.LEFT)
-        tk.Label(
-            head2, text="出现 / 中 / 碎片（红=品级6+）", bg=page_bg, fg=sub
-        ).pack(side=tk.RIGHT)
 
         holder = tk.Frame(parent, bg=page_bg)
         holder.pack(fill=tk.BOTH, expand=True)
