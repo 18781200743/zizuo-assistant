@@ -2382,17 +2382,8 @@ class AppUI:
         chooser.pack(fill=tk.X, pady=(0, 8))
         for col in range(2):
             chooser.columnconfigure(col, weight=1)
-        play_items = [
-            ("daily", "日常任务"),
-            ("arena", "荣耀竞技场"),
-            ("rogue", "杀戮尖塔"),
-            ("plank", "跳一跳"),
-            ("farm", "农场"),
-            ("talisman", "护符升级"),
-            ("guild", "公会情报"),
-            ("maze", "公会迷宫"),
-        ]
-        play_items = [item for item in play_items if item[0] not in self.HIDDEN_PLAY]
+        # 功能玩法只保留「跳一跳」，其它玩法入口不再显示
+        play_items = [("plank", "跳一跳")]
         for index, (key, text) in enumerate(play_items):
             row, col = divmod(index, 2)
             span = 2 if index == len(play_items) - 1 and len(play_items) % 2 else 1
@@ -2659,6 +2650,9 @@ class AppUI:
         maze = ttk.LabelFrame(content, text="公会迷宫", padding=8)
         self._build_maze_panel(maze)
         self._play_panels["maze"] = maze
+
+        # 现在只保留跳一跳，进页面直接显示它
+        self._play_select("plank")
 
     def _play_select(self, key: str) -> None:
         """点功能按钮：只显示选中功能的下面内容，并高亮按钮。"""
