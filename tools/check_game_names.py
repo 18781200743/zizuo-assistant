@@ -51,6 +51,7 @@ LOCAL_NAMES = {
     "ASSET_DIR", "DARK_CARD", "DARK_LINE", "RUNNER_JS", "ZIZUO_DEV", "BG_BOTTOM",
     "CARD_LINE", "ALIASES", "RAW", "PREFIX", "CHEST", "JUMP", "WORD", "KEY",
     "MAX_COUNT", "FAST", "CENTER", "NO_GCOA", "NO_MAP", "NO_CORE", "NO_UNITS", "NO_",
+    "SOLID",
 }
 
 # 已经删掉 UI、但后端还留着的日常任务字段（暂不参与运行命令）。
@@ -60,7 +61,8 @@ DEAD_NAMES = {
 }
 
 # 映射里有的旧名，代码里只作为兜底默认值保留。
-FALLBACK_NAMES = {"PLVT", "EFDX", "YLYI", "CLRB", "GUJG", "ADUX", "WUZI", "ZAVH"}
+# XRFZ 是引擎侧角色 ID 字段，不在任何 bundle 里出现，作为兜底保留。
+FALLBACK_NAMES = {"PLVT", "EFDX", "YLYI", "CLRB", "GUJG", "ADUX", "WUZI", "ZAVH", "XRFZ"}
 
 
 def mapping_names() -> set[str]:

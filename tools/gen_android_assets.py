@@ -32,11 +32,10 @@ def main() -> None:
         "window.ZZ_MAPPING = " + json.dumps(mapping, ensure_ascii=False) + ";\n",
         encoding="utf-8",
     )
+    # runtime.js 与 PC 的 RUNTIME_JS 一致，里面仍是旧基线名，
+    # 每个 build 都要按自己的 runtimeNames 翻译一次（和 PC 注入逻辑相同）。
     renames = {
-        build: (
-            {} if build == "4758a"
-            else (data.get("runtimeNames") or {})
-        )
+        build: (data.get("runtimeNames") or {})
         for build, data in (mapping.get("builds") or {}).items()
     }
     (OUT / "renames.js").write_text(

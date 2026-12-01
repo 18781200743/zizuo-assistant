@@ -2191,22 +2191,37 @@ class AppUI:
     HIDDEN_PLAY = {"talisman", "rogue"}
 
     def _game_role_id(self) -> str:
-        """从游戏里读当前角色 ID（模型 GZZR）。"""
+        """从游戏里读当前角色 ID（旧名 GZZR，按当前 build 映射自动切换）。"""
+        holders: List[str] = ["HBJS"]
+        id_fields: List[str] = ["GZZR"]
+        try:
+            for build in (load_mapping().get("builds") or {}).values():
+                holder = ((build.get("gacha") or {}).get("hero") or {}).get("model")
+                fields = (build.get("redPacket") or {}).get("fields") or {}
+                field = fields.get("selfId") or fields.get("claimPlayer")
+                if holder and holder not in holders:
+                    holders.append(holder)
+                if field and field not in id_fields:
+                    id_fields.append(field)
+        except Exception:  # noqa: BLE001
+            pass
+        id_fields.append("XRFZ")
         try:
             raw = self._plank_eval(
                 "(function(){try{"
+                "var holders=%s,fields=%s;"
+                "for(var hi=0;hi<holders.length;hi++){"
+                "for(var fi=0;fi<fields.length;fi++){"
+                "var holder=holders[hi],field=fields[fi];"
                 "for (const p of window.System.entries()) {"
                 "var e=p[1]; if(!e||typeof e!=='object') continue;"
-                "var m=e.HBJS||e; if(m&&typeof m==='object'&&m.GZZR) return String(m.GZZR);"
-                "}"
-                "for (const p of window.System.entries()) {"
-                "var e2=p[1]; if(!e2||typeof e2!=='object') continue;"
-                "var m2=e2.HBJS||e2; if(m2&&typeof m2==='object'&&m2.XRFZ) return String(m2.XRFZ);"
-                "}"
+                "var m=e[holder]||e; if(m&&typeof m==='object'&&m[field]) return String(m[field]);"
+                "}}}"
                 "var rid = window.localStorage.getItem('RoleID') || window.localStorage.getItem('roleId');"
                 "if (rid) return String(rid);"
                 "return String(window.localStorage.getItem('OpenID')||'');"
                 "}catch(e){return ''}})()"
+                % (json.dumps(holders), json.dumps(id_fields))
             )
             return str(raw or "").strip()
         except Exception:  # noqa: BLE001

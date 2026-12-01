@@ -350,9 +350,7 @@
   }
 
   function translateRuntime(js, b) {
-    // runtime 206 起直接用当前版本(4758a)的内部名，不再套 201 的旧名对照表
-    var versionMatch = /const VERSION = (\d+);/.exec(js);
-    if (versionMatch && Number(versionMatch[1]) >= 206) return js;
+    // runtime.js 和 PC RUNTIME_JS 一样用旧基线名，每个 build 都按 runtimeNames 翻译。
     var table = (window.ZZ_RENAMES && window.ZZ_RENAMES[b]) || {};
     Object.keys(table).sort(function (a, c) { return c.length - a.length; }).forEach(function (oldName) {
       var newName = table[oldName];
