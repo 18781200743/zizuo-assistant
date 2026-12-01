@@ -34,46 +34,6 @@
         "singleton": "AWXW",
         "events": "VZKG"
       },
-      "_wishComment": [
-        "祈愿领取 = 祈愿之殿（英雄碎片挂机）的 FDBN 服务：KKWL 查询、PYHE 按槽位领取、",
-        "ICDL(槽位,英雄) 放入、ENNA 服务端是否可用、WLNG 活动时间窗。",
-        "状态枚举在 TUFK.UCXH：HWUB=2 空闲（领取后就是这个）、MNLE=3 搜索中（JXTM 有未来的结束时间）、",
-        "XNGZ=4 已完成可领取（游戏里红色角标就是它）。",
-        "字段：ARRW 槽位号、GAST 英雄、ROPG 状态、HPLI 开始、JXTM 结束。"
-      ],
-      "wish": {
-        "service": "FDBN",
-        "model": "RTEZ",
-        "slots": "TTYE",
-        "query": "KKWL",
-        "claim": "PYHE",
-        "put": "ICDL",
-        "available": "ENNA",
-        "open": "WLNG",
-        "clock": {
-          "module": "GLPJ",
-          "export": "GLPJ",
-          "singleton": "AWXW",
-          "method": "DXHK"
-        },
-        "fields": {
-          "id": "ARRW",
-          "hero": "GAST",
-          "status": "ROPG",
-          "start": "HPLI",
-          "end": "JXTM"
-        },
-        "result": {
-          "wrapper": "RUKU",
-          "code": "WCHC",
-          "success": 0
-        },
-        "statuses": {
-          "idle": 2,
-          "searching": 3,
-          "done": 4
-        }
-      },
       "statusCodes": {
         "claimable": 1,
         "hasClaimed": 2,
@@ -475,15 +435,6 @@
         "collectible": "QATG",
         "removedFlags": []
       },
-      "chest": {
-        "supported": true,
-        "holder": "HQQD",
-        "world": "VKXX",
-        "service": "HDPD",
-        "preCall": "DELV",
-        "claim": "KMYW",
-        "finish": "IVTK"
-      },
       "clearStuck": {
         "flags": [
           "XXNL",
@@ -533,46 +484,6 @@
         "service": "NHJB",
         "singleton": "IZBA",
         "events": "WQWB"
-      },
-      "_wishComment": [
-        "祈愿领取 = 祈愿之殿（英雄碎片挂机）的 FDBN 服务：KKWL 查询、PYHE 按槽位领取、",
-        "ICDL(槽位,英雄) 放入、ENNA 服务端是否可用、WLNG 活动时间窗。",
-        "状态枚举在 TUFK.UCXH：HWUB=2 空闲（领取后就是这个）、MNLE=3 搜索中（JXTM 有未来的结束时间）、",
-        "XNGZ=4 已完成可领取（游戏里红色角标就是它）。",
-        "字段：ARRW 槽位号、GAST 英雄、ROPG 状态、HPLI 开始、JXTM 结束。"
-      ],
-      "wish": {
-        "service": "FVTI",
-        "model": "HBJS",
-        "slots": "SGDW",
-        "query": "YMPL",
-        "claim": "SYCK",
-        "put": "ROXM",
-        "available": "RXEQ",
-        "open": "GQPK",
-        "clock": {
-          "module": "JNUJ",
-          "export": "JNUJ",
-          "singleton": "IZBA",
-          "method": "FTUF"
-        },
-        "fields": {
-          "id": "UFFZ",
-          "hero": "DDKR",
-          "status": "SNKP",
-          "start": "MYLZ",
-          "end": "QWQL"
-        },
-        "result": {
-          "wrapper": "ZMCL",
-          "code": "TCFK",
-          "success": 0
-        },
-        "statuses": {
-          "idle": 2,
-          "searching": 3,
-          "done": 4
-        }
       },
       "statusCodes": {
         "claimable": 1,
@@ -1234,10 +1145,6 @@
         "camp": "ROWA",
         "stronghold": "DGRE"
       },
-      "chest": {
-        "supported": true,
-        "controller": "boss_chest"
-      },
       "clearStuck": {
         "flags": [
           "XXNL",
@@ -1362,46 +1269,6 @@
         "service": "KCAR",
         "singleton": "NENM",
         "events": "UVOW"
-      },
-      "_wishComment": [
-        "祈愿领取 = 祈愿之殿（英雄碎片挂机）的 FDBN 服务：KKWL 查询、PYHE 按槽位领取、",
-        "ICDL(槽位,英雄) 放入、ENNA 服务端是否可用、WLNG 活动时间窗。",
-        "状态枚举在 TUFK.UCXH：HWUB=2 空闲（领取后就是这个）、MNLE=3 搜索中（JXTM 有未来的结束时间）、",
-        "XNGZ=4 已完成可领取（游戏里红色角标就是它）。",
-        "字段：ARRW 槽位号、GAST 英雄、ROPG 状态、HPLI 开始、JXTM 结束。"
-      ],
-      "wish": {
-        "service": "HIHS",
-        "model": "NKGL",
-        "slots": "LKRY",
-        "query": "LVTD",
-        "claim": "AOWY",
-        "put": "WTHH",
-        "available": "UVIR",
-        "open": "AJVT",
-        "clock": {
-          "module": "CYXU",
-          "export": "CYXU",
-          "singleton": "NENM",
-          "method": "ANLE"
-        },
-        "fields": {
-          "id": "GFAU",
-          "hero": "UGNJ",
-          "status": "AIFV",
-          "start": "QDJQ",
-          "end": "MEMK"
-        },
-        "result": {
-          "wrapper": "HONC",
-          "code": "YEFP",
-          "success": 0
-        },
-        "statuses": {
-          "idle": 2,
-          "searching": 3,
-          "done": 4
-        }
       },
       "statusCodes": {
         "claimable": 1,
@@ -1983,10 +1850,6 @@
         "teamPower": "YSFU",
         "camp": "JBND",
         "stronghold": "DORE"
-      },
-      "chest": {
-        "supported": true,
-        "controller": "boss_chest"
       },
       "clearStuck": {
         "flags": [

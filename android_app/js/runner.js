@@ -1,13 +1,7 @@
 (function(){try{
 (function () {
-  if (window.__zzCmd && window.__zzCmd.v === 4) return 'ok';
+  if (window.__zzCmd && window.__zzCmd.v === 3) return 'ok';
   var find = function (x, y) {
-    // 优先直接发给游戏画布：切图/加载时可能有盖在上面的节点，
-    // elementFromPoint 会拿到临时元素，加载完就变成脱节节点，后续事件全丢。
-    try { if (window.cc && cc.game && cc.game.canvas) return cc.game.canvas; } catch (e) { /* ignore */ }
-    var c = null;
-    try { c = document.getElementById("GameCanvas") || document.querySelector("canvas"); } catch (e) { c = null; }
-    if (c) return c;
     try { return document.elementFromPoint(x, y) || document.body || document.documentElement; }
     catch (e) { return document.body || document.documentElement; }
   };
@@ -36,19 +30,13 @@
     if (ev) { try { el.dispatchEvent(ev); } catch (e) { /* ignore */ } }
   };
   var el = null;
-  var touchMode = ("ontouchstart" in window) || (navigator.maxTouchPoints || 0) > 0;
   window.__zzCmd = {
-    v: 4,
+    v: 3,
     click: function (x, y) {
       var t = find(x, y);
-      if (touchMode) {
-        fire(t, 'touchstart', x, y, 1);
-        fire(t, 'touchend', x, y, 0);
-      } else {
-        fire(t, 'pointerdown', x, y, 1); fire(t, 'mousedown', x, y, 1);
-        fire(t, 'pointerup', x, y, 0); fire(t, 'mouseup', x, y, 0);
-        fire(t, 'click', x, y, 0);
-      }
+      fire(t, 'pointerdown', x, y, 1); fire(t, 'mousedown', x, y, 1);
+      fire(t, 'pointerup', x, y, 0); fire(t, 'mouseup', x, y, 0);
+      fire(t, 'click', x, y, 0);
       return 'ok';
     },
     wheel: function (dx, dy, x, y) {
@@ -65,29 +53,17 @@
     },
     down: function (x, y) {
       el = find(x, y);
-      if (touchMode) {
-        fire(el, 'touchstart', x, y, 1);
-      } else {
-        fire(el, 'pointerdown', x, y, 1); fire(el, 'mousedown', x, y, 1);
-      }
+      fire(el, 'pointerdown', x, y, 1); fire(el, 'mousedown', x, y, 1);
       return 'ok';
     },
     move: function (x, y) {
-      var t = find(x, y) || el;
-      if (touchMode) {
-        fire(t, 'touchmove', x, y, 1);
-      } else {
-        fire(t, 'pointermove', x, y, 1); fire(t, 'mousemove', x, y, 1);
-      }
+      var t = el || find(x, y);
+      fire(t, 'pointermove', x, y, 1); fire(t, 'mousemove', x, y, 1);
       return 'ok';
     },
     up: function (x, y) {
-      var t = find(x, y) || el;
-      if (touchMode) {
-        fire(t, 'touchend', x, y, 0);
-      } else {
-        fire(t, 'pointerup', x, y, 0); fire(t, 'mouseup', x, y, 0);
-      }
+      var t = el || find(x, y);
+      fire(t, 'pointerup', x, y, 0); fire(t, 'mouseup', x, y, 0);
       el = null;
       return 'ok';
     },
@@ -98,22 +74,12 @@
 }catch(e){}})();
 
 (function () {
-  if (window.__zzRun && window.__zzRun.v === 4) return;
+  if (window.__zzRun && window.__zzRun.v === 2) return;
   var ANGLES = {
     "上": 0, "右上": 45, "右": 90, "右下": 135,
     "下": 180, "左下": 225, "左": 270, "左上": 315
   };
   var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null };
-  var CHEST = {
-    service: "DNTD", query: "XMQR", claim: "SUZK", detail: "ZDKN",
-    quotaInfo: "EIYZ", quotaTotal: "BJAX", quotaUsed: "QNQM",
-    holder: "GCOA", world: "VZZY", moxing: "STDU", container: "OQCB", table: "YVTD",
-    compModule: "OIMR", comp: "WUEK", typeModule: "QOBZ", types: "IJAN", bossType: "BWVI",
-    unit: "BSSG", unitId: "TOXH", interact: "SARG", data: "DVPV", has: "HCCM",
-    typeField: "LFWE", bossField: "LHUO", srcField: "NNPY", idxField: "POBP",
-    yInfo: "WZMM", yIsBoss: "LMLA", yBoss: "CAVE", ySrc: "ZKDC", yIdx: "NJCG",
-    normal: "NMMA", double: "KAQL", doubleBtn: "ZUOO"
-  };
   var COLLECT_KEYWORDS = {
     "木材": ["木材", "木头", "木"],
     "矿石": ["蓝矿石", "红矿石", "矿石", "矿"],
@@ -213,41 +179,6 @@
     return { w: s && s.w ? s.w : innerWidth, h: s && s.h ? s.h : innerHeight };
   }
 
-  // 游戏页被助手盖住/切到后台时，Cocos 会暂停，模拟摇杆不会生效。
-  function mapLoading() {
-    try {
-      var mc = (mapCfg().mc || {});
-      var world = window[mc.holder || "GCOA"];
-      var scene = world && world[mc.scene || "STDU"];
-      if (scene && mc.loading && scene[mc.loading]) return true;
-    } catch (e) { /* ignore */ }
-    return false;
-  }
-
-  function pagePlayable() {
-    try { if (document.visibilityState === "hidden") return false; } catch (e) { /* ignore */ }
-    try {
-      if (window.cc && cc.game && typeof cc.game.isPaused === "function" && cc.game.isPaused()) {
-        return false;
-      }
-    } catch (e) { /* ignore */ }
-    // 切图/传送时游戏会锁住摇杆：这段时间按下去会被直接丢掉
-    if (mapLoading()) return false;
-    return true;
-  }
-
-  function waitPlayable(limitMs) {
-    var began = Date.now();
-    return new Promise(function (resolve) {
-      (function check() {
-        if (state.stop) return resolve(false);
-        if (pagePlayable()) return resolve(true);
-        if (Date.now() - began >= limitMs) return resolve(false);
-        setTimeout(check, 150);
-      })();
-    });
-  }
-
   // ---------- 各指令 ----------
   function cmdWait(args) {
     var secs = num(args, 0, "等待秒数");
@@ -259,13 +190,10 @@
     var x = pct(num(args, 0, "点击 X"), "点击 X");
     var y = pct(num(args, 1, "点击 Y"), "点击 Y");
     var s = viewSize();
-    // 刚传送完还在加载时点击也会被游戏忽略，先等一小会儿
-    return waitPlayable(8000).then(function () {
-      var res = evalJs("(function(){try{return String(window.__zzCmd&&window.__zzCmd.click?window.__zzCmd.click(" +
-        (x / 100 * s.w) + "," + (y / 100 * s.h) + "):'no')}catch(e){return 'ERR '+e.message}})()");
-      if (res && String(res).indexOf("ERR") === 0) throw new Error(String(res));
-      return sleep(120);
-    });
+    var res = evalJs("(function(){try{return String(window.__zzCmd&&window.__zzCmd.click?window.__zzCmd.click(" +
+      (x / 100 * s.w) + "," + (y / 100 * s.h) + "):'no')}catch(e){return 'ERR '+e.message}})()");
+    if (res && String(res).indexOf("ERR") === 0) throw new Error(String(res));
+    return sleep(120);
   }
 
   function cmdWheel(args) {
@@ -302,58 +230,23 @@
     var cx = cfg.cx === undefined ? 50 : cfg.cx;
     var cy = cfg.cy === undefined ? 78 : cfg.cy;
     var r = cfg.r === undefined ? 8 : cfg.r;
-    var code = "(function(){try{var s=window.__zzCmd.size();" +
-      "var cx=s.w*" + cx + "/100,cy=s.h*" + cy + "/100;" +
-      "var rr=Math.min(s.w,s.h)*" + r + "/100;";
-    var down = code + "window.__zzCmd.down(cx,cy);return 'ok'}catch(e){return 'ERR '+e.message}})()";
-    var move = code + "window.__zzCmd.move(cx+rr*" + dx + ",cy+rr*" + dy + ");return 'ok'}catch(e){return 'ERR '+e.message}})()";
-    var up = "(function(){try{window.__zzCmd.up()}catch(e){}})()";
-
-    // 传送/切图时游戏线程会卡住，按真实经过时间算会把移动时间全耗掉。
-    // 这里改成按“游戏没卡顿的时间”累计，卡住的那段直接跳过。
-    return waitPlayable(30000).then(function (ok) {
-      if (!ok) throw new Error(state.stop ? "STOP" : "地图还在加载或游戏画面没在前台，摇杆暂时用不了；请稍等或让游戏保持显示");
-      var res = evalJs(down);
-      if (String(res).indexOf("ERR") === 0) throw new Error(String(res));
-      return new Promise(function (resolve, reject) {
-        var moved = 0;
-        var last = performance.now();
-        var began = Date.now();
-        var hardLimit = secs * 1000 + 30000;
-        var done = false;
-        var needDown = false;
-        function finish(err) {
-          if (done) return;
-          done = true;
-          clearInterval(timer);
-          evalJs(up);
-          if (err) reject(err); else resolve();
+    var down = "(function(){try{var s=window.__zzCmd.size();var cx=s.w*" + cx + "/100,cy=s.h*" + cy + "/100;" +
+      "var rr=Math.min(s.w,s.h)*" + r + "/100;window.__zzCmd.down(cx+rr*" + dx + ",cy+rr*" + dy + ");return 'ok'}catch(e){return 'ERR '+e.message}})()";
+    var move = "(function(){try{var s=window.__zzCmd.size();var cx=s.w*" + cx + "/100,cy=s.h*" + cy + "/100;" +
+      "var rr=Math.min(s.w,s.h)*" + r + "/100;window.__zzCmd.move(cx+rr*" + dx + ",cy+rr*" + dy + ");return 'ok'}catch(e){return 'ERR '+e.message}})()";
+    var res = evalJs(down);
+    if (String(res).indexOf("ERR") === 0) throw new Error(String(res));
+    var t0 = Date.now();
+    return new Promise(function (resolve, reject) {
+      (function tick() {
+        if (state.stop) return reject(new Error("STOP"));
+        if (Date.now() - t0 >= secs * 1000) {
+          evalJs("(function(){try{window.__zzCmd.up()}catch(e){}})()");
+          return resolve();
         }
-        var timer = setInterval(function () {
-          if (state.stop) return finish(new Error("STOP"));
-          var now = performance.now();
-          var dt = now - last;
-          last = now;
-          if (Date.now() - began > hardLimit) {
-            return finish(new Error("移动超时：游戏画面可能被切到后台了"));
-          }
-          if (!pagePlayable()) {
-            // 游戏被盖住/暂停：不计时，等它回到前台再继续
-            needDown = true;
-            return;
-          }
-          // 单帧超过 300ms 说明主线程卡了一下（切图/加载），这段时间不算移动
-          if (dt > 0 && dt < 300) moved += dt;
-          else if (dt >= 300) needDown = true;
-          if (moved >= secs * 1000) return finish();
-          // 切图/暂停后 Cocos 可能把之前的触摸丢掉了，重新按一次摇杆
-          if (needDown) {
-            needDown = false;
-            evalJs(down);
-          }
-          evalJs(move);
-        }, 60);
-      });
+        evalJs(move);
+        setTimeout(tick, 80);
+      })();
     });
   }
 
@@ -374,12 +267,7 @@
       var mapApi = cfg.mc.teleport || "LJCS";
       if (world && typeof world[mapApi] === "function") {
         world[mapApi](1, 1, function () {});
-        return sleep(700).then(function () {
-          return waitPlayable(30000);
-        }).then(function (ok) {
-          if (!ok) throw new Error(state.stop ? "STOP" : "回城后地图加载太久，摇杆用不了；请让游戏画面保持显示");
-          return sleep(400);
-        });
+        return sleep(1200);
       }
     } catch (e) { /* fall through */ }
     var code = "(function(){try{var world=window['" + holder + "'];var core=world&&world['" + core + "'];" +
@@ -393,13 +281,7 @@
       "world['" + api + "'](spot.x,spot.y,true,function(){});return 'ok'}catch(e){return 'ERR '+e.message}})()";
     var res = evalJs(code);
     if (String(res).indexOf("ERR") === 0) throw new Error(String(res));
-    // 接口传送后要等游戏真正加载完（STDU.VOAT 变 false），否则接下来的摇杆会被丢掉
-    return sleep(700).then(function () {
-      return waitPlayable(30000);
-    }).then(function (ok) {
-      if (!ok) throw new Error(state.stop ? "STOP" : "传送后地图加载太久，摇杆用不了；请让游戏画面保持显示");
-      return sleep(400);
-    });
+    return sleep(800);
   }
 
   function cmdTeleport(args) {
@@ -423,19 +305,9 @@
       "var f=w['" + api + "'];if(typeof f!=='function')return 'ERR 游戏没有传送入口';" +
       "f.call(w," + Number(pick.map_id) + "," + Number(pick.teleport_id || 0) +
       ",function(){});return 'ok'}catch(e){return 'ERR '+e.message}})()";
-    // 地图还在加载时，游戏会直接忽略传送请求
-    return waitPlayable(30000).then(function (ok) {
-      if (!ok) throw new Error(state.stop ? "STOP" : "地图还在加载或游戏画面没在前台，暂时不能传送；请稍后再试");
-      var res = evalJs(code);
-      if (String(res).indexOf("ERR") === 0) throw new Error(String(res));
-      // 接口传送后要等游戏真正加载完（STDU.VOAT 变 false），否则接下来的摇杆会被丢掉
-      return sleep(700).then(function () {
-        return waitPlayable(30000);
-      }).then(function (ready) {
-        if (!ready) throw new Error(state.stop ? "STOP" : "传送后地图加载太久，摇杆用不了；请让游戏画面保持显示");
-        return sleep(400);
-      });
-    });
+    var res = evalJs(code);
+    if (String(res).indexOf("ERR") === 0) throw new Error(String(res));
+    return sleep(900);
   }
 
   function cmdAutoJump(args) {
@@ -769,169 +641,6 @@
     }
   }
 
-  function chestSvcFrom(v) {
-    if (!v) return null;
-    if (typeof v[CHEST.query] === "function" && typeof v[CHEST.claim] === "function") return v;
-    try { if (v.IZBA && typeof v.IZBA[CHEST.query] === "function" && typeof v.IZBA[CHEST.claim] === "function") return v.IZBA; } catch (e) {}
-    return null;
-  }
-
-  async function chestService() {
-    var pairs = [];
-    try { pairs = [...System.entries()]; } catch (e) { pairs = []; }
-    for (var pair of pairs) {
-      var ex = pair[1];
-      var bags = [[ex, "ex"], [ex && ex.fw_gen, "fw"]];
-      for (var bi = 0; bi < bags.length; bi += 1) {
-        var bag = bags[bi][0];
-        if (!bag) continue;
-        var svc = chestSvcFrom(bag[CHEST.service]);
-        if (svc) return svc;
-        var names = [];
-        try { names = Object.getOwnPropertyNames(bag); } catch (e) { names = []; }
-        for (var ni = 0; ni < names.length; ni += 1) {
-          svc = chestSvcFrom(bag[names[ni]]);
-          if (svc) return svc;
-        }
-      }
-    }
-    try {
-      if (System && typeof System.import === "function") {
-        var m = await System.import("chunks:///_virtual/" + CHEST.service + ".ts");
-        var found = chestSvcFrom(m && m[CHEST.service]);
-        if (found) return found;
-        if (m && m.IZBA) return chestSvcFrom(m.IZBA);
-        var keys = m ? Object.getOwnPropertyNames(m) : [];
-        for (var k = 0; k < keys.length; k += 1) {
-          found = chestSvcFrom(m[keys[k]]);
-          if (found) return found;
-        }
-      }
-    } catch (e) { /* 模块没加载就继续报服务未就绪 */ }
-    return null;
-  }
-
-  function chestDrops() {
-    var G = window[CHEST.holder];
-    var V = G && G[CHEST.world];
-    var M = G && G[CHEST.moxing];
-    var C = M && M[CHEST.container];
-    var U = C && C[CHEST.table];
-    if (!V || !U) throw new Error("地图实体未就绪");
-    var comp = null, types = null;
-    try { comp = (System.get("chunks:///_virtual/" + CHEST.compModule + ".ts") || {})[CHEST.comp]; } catch (e) {}
-    try { types = (System.get("chunks:///_virtual/" + CHEST.typeModule + ".ts") || {})[CHEST.types]; } catch (e) {}
-    if (!comp || !types) {
-      var pairs = [];
-      try { pairs = [...System.entries()]; } catch (e) { pairs = []; }
-      for (var p = 0; p < pairs.length; p += 1) {
-        var ex = pairs[p][1];
-        if (!comp && ex && ex[CHEST.comp]) comp = ex[CHEST.comp];
-        if (!types && ex && ex[CHEST.types]) types = ex[CHEST.types];
-      }
-    }
-    if (!comp || !types) throw new Error("宝箱组件未就绪");
-    var data = V[CHEST.data](comp) || {};
-    var bossType = types[CHEST.bossType];
-    var rows = [];
-    var iter = typeof U.values === "function" ? U.values() : U.entries();
-    for (var item of iter) {
-      var unit = Array.isArray(item) ? item[1] : item;
-      var id = unit && unit[CHEST.unit] && unit[CHEST.unit][CHEST.unitId];
-      if (!isFinite(id) || id <= 0) continue;
-      if (data[CHEST.typeField][id] !== bossType) continue;
-      if (!V[CHEST.has](id, comp)) continue;
-      if (!(data[CHEST.bossField][id] > 0)) continue;
-      rows.push({
-        id: id,
-        boss: data[CHEST.bossField][id],
-        src: data[CHEST.srcField][id],
-        idx: data[CHEST.idxField][id],
-        unit: unit
-      });
-    }
-    return rows;
-  }
-
-  function chestView(drop) {
-    var scene = window.cc && window.cc.director && window.cc.director.getScene();
-    var found = null;
-    (function walk(n) {
-      if (!n || found) return;
-      var comps = n.components || n._components || [];
-      for (var i = 0; i < comps.length; i += 1) {
-        var c = comps[i];
-        var info = c && c[CHEST.yInfo];
-        if (info && info[CHEST.yIsBoss] === true && info[CHEST.yBoss] === drop.boss
-          && (!drop.src || info[CHEST.ySrc] === drop.src)
-          && (!drop.idx || info[CHEST.yIdx] === drop.idx)) {
-          found = c;
-          break;
-        }
-      }
-      var kids = n.children || [];
-      for (var k = 0; k < kids.length; k += 1) walk(kids[k]);
-    })(scene);
-    return found;
-  }
-
-  async function cmdChest(args) {
-    var limit = 0;
-    if (args && String(args[0] || "").trim() !== "") {
-      var n = Number(args[0]);
-      if (!isFinite(n) || n < 0) throw new Error("开宝箱 的个数必须是数字");
-      limit = Math.floor(n);
-    }
-    var double = !!(args && args[1] && String(args[1]).indexOf("双倍") >= 0);
-    var svc = await chestService();
-    if (!svc) throw new Error("宝箱服务未就绪");
-    var response = await svc[CHEST.query]();
-    var info = response && response[CHEST.quotaInfo];
-    if (!info) throw new Error("读取宝箱次数失败");
-    var total = Number(info[CHEST.quotaTotal]) || 0;
-    var used = Number(info[CHEST.quotaUsed]) || 0;
-    var remaining = Math.max(0, total - used);
-    state.text = "宝箱：剩余 " + remaining + "/" + total;
-    if (remaining <= 0) return;
-    var drops = chestDrops();
-    if (!drops.length) {
-      state.text = "当前地图没有可开的 BOSS 掉落宝箱";
-      return;
-    }
-    var done = 0;
-    for (var i = 0; i < drops.length; i += 1) {
-      if (state.stop) throw new Error("STOP");
-      if (limit && done >= limit) break;
-      if (remaining <= 0) break;
-      var drop = drops[i];
-      try {
-        drop.unit[CHEST.interact]();
-      } catch (e) {
-        continue;
-      }
-      var view = null;
-      for (var t = 0; t < 16; t += 1) {
-        await sleep(250);
-        view = chestView(drop);
-        if (view) break;
-      }
-      if (!view) continue;
-      try {
-        var useDouble = double && view[CHEST.doubleBtn] && view[CHEST.doubleBtn].node
-          && view[CHEST.doubleBtn].node.active === true;
-        var claim = useDouble && typeof view[CHEST.double] === "function"
-          ? view[CHEST.double]() : view[CHEST.normal]();
-        await claim;
-      } catch (e) {
-        continue;
-      }
-      done += 1;
-      remaining -= 1;
-      state.text = "开箱成功 " + done + " 个（剩余 " + remaining + "/" + total + "）";
-      await sleep(800);
-    }
-  }
-
   async function runOne(step) {
     var n = step.name;
     if (n === "等待" || n === "延时" || n === "wait") return cmdWait(step.args);
@@ -943,7 +652,6 @@
     if (n === "传送" || n === "teleport") return cmdTeleport(step.args);
     if (n === "跳一跳" || n === "自动跳" || n === "jumpjump") return cmdAutoJump(step.args);
     if (n === "采集" || n === "collect") return cmdCollect(step.args);
-    if (n === "开宝箱" || n === "chest") return cmdChest(step.args);
     if (n === "跳转" || n === "jump") {
       var no = Number(step.args && step.args[0]);
       if (!isFinite(no) || no < 1) throw new Error("跳转的槽位编号必须是数字");
@@ -1144,7 +852,7 @@
   }
 
   window.__zzRun = {
-    v: 4, MAPPING: window.__zzRunMapping || { builds: {} },
+    v: 2, MAPPING: window.__zzRunMapping || { builds: {} },
     MOVE: window.__zzRunMove || {}, snapshot: snapshot,
     start: start, run: run, stop: stop,
     recordStart: recordStart, recordPoll: recordPoll, recordStop: recordStop

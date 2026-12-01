@@ -10,46 +10,9 @@ sys.path.insert(0, str(ROOT))
 
 from app.instruction_library import load_library  # noqa: E402
 from app.instruction_runner import JS_INSTALL, load_automation_config  # noqa: E402
-from app.chest_4758a import N  # noqa: E402
 
 OUT = ROOT / "android_app" / "js"
 
-CHEST_ALIASES = {
-    "__SVC__": "bx_fuwu",
-    "__QUERY__": "bx_chaCishu",
-    "__CLAIM__": "bx_lingqu",
-    "__DETAIL__": "bx_chaXiangqing",
-    "__INFO__": "bx_cishuXinxi",
-    "__TOTAL__": "bx_cishuZong",
-    "__USED__": "bx_yiLing",
-    "__HOLDER__": "dt_fuwu",
-    "__WORLD__": "dt_shitiShijie",
-    "__MOXING__": "dt_moxing",
-    "__CONTAINER__": "dt_danweiShituRongqi",
-    "__TABLE__": "dt_danweiShituBiao",
-    "__COMPMOD__": "bx_shitiZujianGen",
-    "__COMP__": "bx_shitiZujian",
-    "__TYPMOD__": "bx_shitiLeixingGen",
-    "__TYPES__": "bx_shitiLeixingMeiju",
-    "__BOSSTYPE__": "bx_shitiShoulingLeixing",
-    "__UNIT__": "dt_danweiShiti",
-    "__UNITID__": "dt_shitiBianhao",
-    "__INTERACT__": "dt_danweiJiaohu",
-    "__DATA__": "dt_chaShitiZujian",
-    "__HAS__": "dt_shitiHanZujian",
-    "__TYPEF__": "bx_shitiLeixing",
-    "__BOSSF__": "bx_shitiShoulingId",
-    "__SRCF__": "bx_shitiDiaoluoShili",
-    "__IDXF__": "bx_shitiDiaoluoSuoyin",
-    "__YINFO__": "bx_yulanXinxi",
-    "__YISBOSS__": "bx_shifouBoss",
-    "__YBOSS__": "bx_laiyuanBoss",
-    "__YSRC__": "bx_yulanDiaoluoShili",
-    "__YIDX__": "bx_yulanDiaoluoSuoyin",
-    "__NCLAIM__": "bx_putongLingqu",
-    "__DCLAIM__": "bx_shuangbeiLingqu",
-    "__DBTN__": "bx_shuangbeiAnniu",
-}
 
 RUNNER_JS = r"""
 (function () {
@@ -59,16 +22,6 @@ RUNNER_JS = r"""
     "下": 180, "左下": 225, "左": 270, "左上": 315
   };
   var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null };
-  var CHEST = {
-    service: __SVC__, query: __QUERY__, claim: __CLAIM__, detail: __DETAIL__,
-    quotaInfo: __INFO__, quotaTotal: __TOTAL__, quotaUsed: __USED__,
-    holder: __HOLDER__, world: __WORLD__, moxing: __MOXING__, container: __CONTAINER__, table: __TABLE__,
-    compModule: __COMPMOD__, comp: __COMP__, typeModule: __TYPMOD__, types: __TYPES__, bossType: __BOSSTYPE__,
-    unit: __UNIT__, unitId: __UNITID__, interact: __INTERACT__, data: __DATA__, has: __HAS__,
-    typeField: __TYPEF__, bossField: __BOSSF__, srcField: __SRCF__, idxField: __IDXF__,
-    yInfo: __YINFO__, yIsBoss: __YISBOSS__, yBoss: __YBOSS__, ySrc: __YSRC__, yIdx: __YIDX__,
-    normal: __NCLAIM__, double: __DCLAIM__, doubleBtn: __DBTN__
-  };
   var COLLECT_KEYWORDS = {
     "木材": ["木材", "木头", "木"],
     "矿石": ["蓝矿石", "红矿石", "矿石", "矿"],
@@ -630,169 +583,6 @@ RUNNER_JS = r"""
     }
   }
 
-  function chestSvcFrom(v) {
-    if (!v) return null;
-    if (typeof v[CHEST.query] === "function" && typeof v[CHEST.claim] === "function") return v;
-    try { if (v.IZBA && typeof v.IZBA[CHEST.query] === "function" && typeof v.IZBA[CHEST.claim] === "function") return v.IZBA; } catch (e) {}
-    return null;
-  }
-
-  async function chestService() {
-    var pairs = [];
-    try { pairs = [...System.entries()]; } catch (e) { pairs = []; }
-    for (var pair of pairs) {
-      var ex = pair[1];
-      var bags = [[ex, "ex"], [ex && ex.fw_gen, "fw"]];
-      for (var bi = 0; bi < bags.length; bi += 1) {
-        var bag = bags[bi][0];
-        if (!bag) continue;
-        var svc = chestSvcFrom(bag[CHEST.service]);
-        if (svc) return svc;
-        var names = [];
-        try { names = Object.getOwnPropertyNames(bag); } catch (e) { names = []; }
-        for (var ni = 0; ni < names.length; ni += 1) {
-          svc = chestSvcFrom(bag[names[ni]]);
-          if (svc) return svc;
-        }
-      }
-    }
-    try {
-      if (System && typeof System.import === "function") {
-        var m = await System.import("chunks:///_virtual/" + CHEST.service + ".ts");
-        var found = chestSvcFrom(m && m[CHEST.service]);
-        if (found) return found;
-        if (m && m.IZBA) return chestSvcFrom(m.IZBA);
-        var keys = m ? Object.getOwnPropertyNames(m) : [];
-        for (var k = 0; k < keys.length; k += 1) {
-          found = chestSvcFrom(m[keys[k]]);
-          if (found) return found;
-        }
-      }
-    } catch (e) { /* 模块没加载就继续报服务未就绪 */ }
-    return null;
-  }
-
-  function chestDrops() {
-    var G = window[CHEST.holder];
-    var V = G && G[CHEST.world];
-    var M = G && G[CHEST.moxing];
-    var C = M && M[CHEST.container];
-    var U = C && C[CHEST.table];
-    if (!V || !U) throw new Error("地图实体未就绪");
-    var comp = null, types = null;
-    try { comp = (System.get("chunks:///_virtual/" + CHEST.compModule + ".ts") || {})[CHEST.comp]; } catch (e) {}
-    try { types = (System.get("chunks:///_virtual/" + CHEST.typeModule + ".ts") || {})[CHEST.types]; } catch (e) {}
-    if (!comp || !types) {
-      var pairs = [];
-      try { pairs = [...System.entries()]; } catch (e) { pairs = []; }
-      for (var p = 0; p < pairs.length; p += 1) {
-        var ex = pairs[p][1];
-        if (!comp && ex && ex[CHEST.comp]) comp = ex[CHEST.comp];
-        if (!types && ex && ex[CHEST.types]) types = ex[CHEST.types];
-      }
-    }
-    if (!comp || !types) throw new Error("宝箱组件未就绪");
-    var data = V[CHEST.data](comp) || {};
-    var bossType = types[CHEST.bossType];
-    var rows = [];
-    var iter = typeof U.values === "function" ? U.values() : U.entries();
-    for (var item of iter) {
-      var unit = Array.isArray(item) ? item[1] : item;
-      var id = unit && unit[CHEST.unit] && unit[CHEST.unit][CHEST.unitId];
-      if (!isFinite(id) || id <= 0) continue;
-      if (data[CHEST.typeField][id] !== bossType) continue;
-      if (!V[CHEST.has](id, comp)) continue;
-      if (!(data[CHEST.bossField][id] > 0)) continue;
-      rows.push({
-        id: id,
-        boss: data[CHEST.bossField][id],
-        src: data[CHEST.srcField][id],
-        idx: data[CHEST.idxField][id],
-        unit: unit
-      });
-    }
-    return rows;
-  }
-
-  function chestView(drop) {
-    var scene = window.cc && window.cc.director && window.cc.director.getScene();
-    var found = null;
-    (function walk(n) {
-      if (!n || found) return;
-      var comps = n.components || n._components || [];
-      for (var i = 0; i < comps.length; i += 1) {
-        var c = comps[i];
-        var info = c && c[CHEST.yInfo];
-        if (info && info[CHEST.yIsBoss] === true && info[CHEST.yBoss] === drop.boss
-          && (!drop.src || info[CHEST.ySrc] === drop.src)
-          && (!drop.idx || info[CHEST.yIdx] === drop.idx)) {
-          found = c;
-          break;
-        }
-      }
-      var kids = n.children || [];
-      for (var k = 0; k < kids.length; k += 1) walk(kids[k]);
-    })(scene);
-    return found;
-  }
-
-  async function cmdChest(args) {
-    var limit = 0;
-    if (args && String(args[0] || "").trim() !== "") {
-      var n = Number(args[0]);
-      if (!isFinite(n) || n < 0) throw new Error("开宝箱 的个数必须是数字");
-      limit = Math.floor(n);
-    }
-    var double = !!(args && args[1] && String(args[1]).indexOf("双倍") >= 0);
-    var svc = await chestService();
-    if (!svc) throw new Error("宝箱服务未就绪");
-    var response = await svc[CHEST.query]();
-    var info = response && response[CHEST.quotaInfo];
-    if (!info) throw new Error("读取宝箱次数失败");
-    var total = Number(info[CHEST.quotaTotal]) || 0;
-    var used = Number(info[CHEST.quotaUsed]) || 0;
-    var remaining = Math.max(0, total - used);
-    state.text = "宝箱：剩余 " + remaining + "/" + total;
-    if (remaining <= 0) return;
-    var drops = chestDrops();
-    if (!drops.length) {
-      state.text = "当前地图没有可开的 BOSS 掉落宝箱";
-      return;
-    }
-    var done = 0;
-    for (var i = 0; i < drops.length; i += 1) {
-      if (state.stop) throw new Error("STOP");
-      if (limit && done >= limit) break;
-      if (remaining <= 0) break;
-      var drop = drops[i];
-      try {
-        drop.unit[CHEST.interact]();
-      } catch (e) {
-        continue;
-      }
-      var view = null;
-      for (var t = 0; t < 16; t += 1) {
-        await sleep(250);
-        view = chestView(drop);
-        if (view) break;
-      }
-      if (!view) continue;
-      try {
-        var useDouble = double && view[CHEST.doubleBtn] && view[CHEST.doubleBtn].node
-          && view[CHEST.doubleBtn].node.active === true;
-        var claim = useDouble && typeof view[CHEST.double] === "function"
-          ? view[CHEST.double]() : view[CHEST.normal]();
-        await claim;
-      } catch (e) {
-        continue;
-      }
-      done += 1;
-      remaining -= 1;
-      state.text = "开箱成功 " + done + " 个（剩余 " + remaining + "/" + total + "）";
-      await sleep(800);
-    }
-  }
-
   async function runOne(step) {
     var n = step.name;
     if (n === "等待" || n === "延时" || n === "wait") return cmdWait(step.args);
@@ -804,7 +594,6 @@ RUNNER_JS = r"""
     if (n === "传送" || n === "teleport") return cmdTeleport(step.args);
     if (n === "跳一跳" || n === "自动跳" || n === "jumpjump") return cmdAutoJump(step.args);
     if (n === "采集" || n === "collect") return cmdCollect(step.args);
-    if (n === "开宝箱" || n === "chest") return cmdChest(step.args);
     if (n === "跳转" || n === "jump") {
       var no = Number(step.args && step.args[0]);
       if (!isFinite(no) || no < 1) throw new Error("跳转的槽位编号必须是数字");
@@ -1030,10 +819,6 @@ def main() -> None:
         encoding="utf-8", newline="\n",
     )
     runner_js = RUNNER_JS
-    for placeholder, alias in CHEST_ALIASES.items():
-        runner_js = runner_js.replace(placeholder, json.dumps(N(alias)))
-    if any(placeholder in runner_js for placeholder in CHEST_ALIASES):
-        raise SystemExit("runner.js 还有未替换的占位符")
     (OUT / "runner.js").write_text(
         "(function(){try{" + JS_INSTALL + "}catch(e){}})();\n" + runner_js,
         encoding="utf-8", newline="\n",

@@ -5,7 +5,7 @@
 
 支持：
     移动(方向或角度,秒) / 等待(秒) / 点击(X%,Y%) / 滚轮(方向,量[,X%,Y%])
-    传送(章节,地图[,大陆]) / 回城() / 采集(物品) / 开宝箱([个数][,普通|双倍]) / 停止()
+    传送(章节,地图[,大陆]) / 回城() / 采集(物品) / 停止()
 只做执行核心（单脚本）：跳转(槽位) 需要多槽位，暂不支持。
 """
 
@@ -20,7 +20,6 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .instruction_library import ScriptError, parse_script
 from .commands_store import SLOT_COUNT
-from .chest_4758a import run_chest_4758a
 
 # 和 game_storage_sync 一致：方向名对应的角度（0=上，顺时针）
 DIRECTION_ANGLES: Dict[str, float] = {
@@ -266,91 +265,6 @@ def _js_enter_map(mapping: Dict[str, Any], map_id: int, teleport_id: int) -> str
   } catch (e) { return 'ERR ' + ((e && e.message) || e); }
 })()
 """ % (_js(mapping), int(map_id), int(teleport_id), int(map_id), int(teleport_id))
-
-
-def _js_chest_service(mapping: Dict[str, Any]) -> str:
-    """宝箱服务：从映射里取服务容器/世界/服务名，不再写死。"""
-    b = (((mapping or {}).get("builds") or {}).get((mapping or {}).get("current") or "") or {})
-    chest = b.get("chest") or {}
-    holder = str(chest.get("holder") or "HQQD")
-    world_name = str(chest.get("world") or (b.get("map") or {}).get("holder") or "VKXX")
-    service = str(chest.get("service") or "HDPD")
-    return r"""
-(function () {
-  for (var pair of window.System.entries()) {
-    var ex = pair[1];
-    if (!ex || typeof ex !== 'object') continue;
-    var gen = ex[%s];
-    if (gen && gen[%s] && gen[%s]) return gen[%s];
-  }
-  return null;
-})()
-""" % (_js(holder), _js(world_name), _js(service), _js(service))
-
-
-def _js_chest_targets(mapping: Dict[str, Any]) -> str:
-    """当前地图里能开宝箱的 BOSS（名字带 BOSS 的怪）。"""
-    return r"""
-(function () {
-  try {
-    var m = %s;
-    var b = (m.builds || {})[m.current] || {};
-    var mc = b.map || {};
-    var u = mc.unit || {};
-    var world = window[mc.holder || 'VKXX'];
-    var core = world[mc.core || 'ZRRU'];
-    var units = core[mc.manager || 'PFTN']()[mc.container || 'UFYI']();
-    var words = (mc.bossKeywords || ['boss', '首领', '精英', '头目']).map(function (w) { return String(w).toLowerCase(); });
-    var rows = [];
-    units[mc.each || 'OOIV'](function (index, unit) {
-      if (!unit) return false;
-      var tag = String(unit[u.tag || 'CLRB'] || '');
-      if (tag !== 'Monster') return false;
-      var name = String((unit[u.point || 'YLYI'] || {}).name || '');
-      var text = name.toLowerCase();
-      var hit = words.some(function (w) { return text.indexOf(w) >= 0; });
-      if (!hit) return false;
-      rows.push({cfg: String(unit[u.configId || 'EFDX']), uid: String(unit[u.entity || 'PLVT']), name: name});
-      return false;
-    });
-    return JSON.stringify(rows);
-  } catch (e) { return 'ERR ' + ((e && e.message) || e); }
-})()
-""" % _js(mapping)
-
-
-def _js_chest_claim(mapping: Dict[str, Any], cfg: str, uid: str, mult: int) -> str:
-    b = (((mapping or {}).get("builds") or {}).get((mapping or {}).get("current") or "") or {})
-    chest = b.get("chest") or {}
-    pre = str(chest.get("preCall") or "DELV")
-    claim = str(chest.get("claim") or "KMYW")
-    finish = str(chest.get("finish") or "IVTK")
-    return r"""
-(function () {
-  try {
-    var chest = %s;
-    if (!chest) return 'ERR 没找到宝箱服务';
-    window.__zzClaim = {s: 'pending'};
-    var cfg = %s, uid = %s, mult = %d;
-    Promise.resolve()
-      .then(function () { return chest[%s](cfg); })
-      .then(function () { return chest[%s](cfg, mult, true, uid, 0); })
-      .then(function () { return chest[%s](cfg, mult, true); })
-      .then(function (r) {
-        var text = JSON.stringify(r) || '';
-        var bad = text.indexOf('Err') >= 0 || text.indexOf('claimed') >= 0;
-        window.__zzClaim = {s: bad ? 'err' : 'ok', raw: text.slice(0, 200)};
-      }, function (e) {
-        window.__zzClaim = {s: 'err', raw: String((e && e.message) || e).slice(0, 200)};
-      });
-    return 'called';
-  } catch (e) { return 'ERR ' + ((e && e.message) || e); }
-})()
-""" % (
-        _js_chest_service(mapping), _js(str(cfg)), _js(str(uid)), int(mult),
-        _js(pre), _js(claim), _js(finish),
-    )
-
 
 
 def _js_teleport_panel(name_prefix: str) -> str:
@@ -933,11 +847,6 @@ class InstructionRunner:
                 raise RuntimeError("采集指令需要一个物品名称或「活动」，例如「采集(红矿石)」或「采集(活动)」")
             self._collect(args)
             return
-        if name in ("开宝箱", "chest"):
-            if len(args) > 2:
-                raise RuntimeError("开宝箱指令格式为「开宝箱(个数)」或「开宝箱(个数,普通/双倍)」")
-            self._chest(args)
-            return
         if name in ("跳转", "jump"):
             self._jump(args)
             return
@@ -1340,77 +1249,6 @@ class InstructionRunner:
     def _jump(self, args: List[str]) -> None:
         """跳转需要多脚本槽位；当前只做执行核心（单脚本），直接给出明确提示。"""
         raise RuntimeError("单脚本模式不支持「跳转」（需要多脚本槽位）")
-
-    def _chest(self, args: List[str]) -> None:
-        """开宝箱(个数,奖励模式)：个数不填=尽量全开；奖励模式=普通/双倍。"""
-        mapping = getattr(self, "_mapping", {}) or {}
-        cb = ((mapping.get("builds") or {}).get(mapping.get("current") or "") or {}).get("chest") or {}
-        if cb.get("supported") is False:
-            raise RuntimeError("开宝箱 暂未适配当前游戏版本（%s）" % (mapping.get("current") or "未知"))
-        limit = 0
-        if args and str(args[0]).strip() != "":
-            try:
-                limit = max(0, int(float(str(args[0]).strip())))
-            except ValueError as exc:
-                raise RuntimeError("开宝箱 的个数必须是数字") from exc
-        mode = ""
-        if len(args) > 1:
-            mode = str(args[1]).strip()
-        mult = 2 if ("双倍" in mode or mode.lower() in ("double", "2")) else 1
-        mapping = getattr(self, "_mapping", None) or {}
-        build = str(mapping.get("current") or "")
-        if build == "4758a" and cb.get("supported"):
-            reward_mode = "double" if mult == 2 else ("auto" if not mode else "normal")
-            run_chest_4758a(self, limit, reward_mode)
-            return
-        raw = self._eval(_js_chest_targets(mapping))
-        text = str(raw)
-        if text.startswith("ERR"):
-            raise RuntimeError("开宝箱失败：%s" % text[4:])
-        try:
-            targets = json.loads(text) if text.startswith("[") else []
-        except ValueError:
-            targets = []
-        if not targets:
-            self._log_line("    当前地图没有可开箱的 BOSS")
-            return
-        self._log_line("    发现 %d 个 BOSS，奖励模式：%s" % (len(targets), "双倍" if mult == 2 else "普通"))
-        done = 0
-        for target in targets:
-            if self._stop.is_set():
-                raise _Stopped()
-            if limit and done >= limit:
-                break
-            cfg = str(target.get("cfg") or "")
-            uid = str(target.get("uid") or "")
-            if not cfg:
-                continue
-            self._eval(_js_chest_claim(mapping, cfg, uid, mult))
-            state = {}
-            for _ in range(12):
-                if self._stop.is_set():
-                    raise _Stopped()
-                time.sleep(0.5)
-                try:
-                    state = json.loads(str(self._eval("JSON.stringify(window.__zzClaim || {})") or "{}"))
-                except ValueError:
-                    state = {}
-                if state.get("s") in ("ok", "err"):
-                    break
-            if state.get("s") == "ok":
-                done += 1
-                self._log_line("    开箱成功：%s" % (target.get("name") or cfg))
-                self._sleep(0.8)
-            else:
-                reason = str(state.get("raw") or "")
-                if "claimed" in reason:
-                    reason = "已经领过"
-                elif "Err" in reason:
-                    reason = reason[reason.find("Err"):][:40]
-                else:
-                    reason = reason[:40] or "未知原因"
-                self._log_line("    跳过 %s（%s）" % (target.get("name") or cfg, reason))
-        self._log_line("    共开箱 %d 个" % done)
 
     def _ensure_collect_watch(self) -> None:
         """确保当前地图的采集事件监听已挂上（切图后自动重挂）。"""

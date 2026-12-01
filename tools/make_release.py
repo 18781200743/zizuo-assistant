@@ -233,8 +233,6 @@ def make_exe() -> Path | None:
         "--add-data",
         f"{ROOT / 'app' / 'commands_presets.json'};app",
         "--add-data",
-        f"{ROOT / 'app' / 'chest_aliases_4758a.json'};app",
-        "--add-data",
         f"{ROOT / 'app' / 'automation_config.json'};app",
         # 首页头图等界面素材
         "--add-data",

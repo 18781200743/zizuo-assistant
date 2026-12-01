@@ -1,8 +1,8 @@
 """游戏辅助控制器：把 JS 运行时注入游戏页，轮询状态，落盘统计。
 
 分工：
-    * JS 运行时（app/assist_script.py）留在游戏页里跑状态机 —— 红包监听、死亡观察、
-      祈愿倒计时都在页面内，不依赖 Python 定时，窗口最小化也不影响。
+    * JS 运行时（app/assist_script.py）留在游戏页里跑状态机 —— 红包监听、死亡观察
+      都在页面内，不依赖 Python 定时，窗口最小化也不影响。
     * 本模块只做三件事：装运行时、按 600ms 取一次快照、把开关指令排队发过去。
     * UI 线程只读本地快照，不会被网络/页面卡住。
 """
@@ -30,7 +30,6 @@ _FEATURE_LABEL = {
     "mob": "小怪死亡等待",
     "boss": "BOSS 死亡等待",
     "redPacket": "快速抢红包",
-    "wish": "祈愿领取",
     "damage": "英雄倍伤",
     "vision": "视野修改",
     "cooldown": "技能冷却",
@@ -47,7 +46,7 @@ _COMBAT_KEYS = ("damage", "vision", "cooldown")
 # 以前把 _desired 全量重放，页面每次重载都会再闪一次/再飞一次，
 # 表现就是「人在走，但一直被拽回上一个闪现点」。
 _PERSISTENT_FEATURES = {
-    "mob", "boss", "redPacket", "wish",
+    "mob", "boss", "redPacket",
     "revive", "heroRevive",
     "damage", "shield", "vision", "cooldown",
 }
@@ -528,7 +527,7 @@ class GameAssist:
         if not isinstance(state, dict) or not state:
             return
         if feature == "stopAll":
-            for key in ("mob", "boss", "redPacket", "wish"):
+            for key in ("mob", "boss", "redPacket"):
                 item = state.get(key)
                 if isinstance(item, dict):
                     item["enabled"] = False

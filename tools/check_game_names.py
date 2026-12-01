@@ -24,7 +24,6 @@ SCAN = [
     "app/instruction_runner.py",
     "app/assist_script.py",
     "app/game_assist.py",
-    "app/chest_4758a.py",
     "app/ui.py",
     "tools/gen_android_runner.py",
     "android_app/js/app.js",
@@ -49,7 +48,7 @@ LOCAL_NAMES = {
     "PNG", "JPG", "GIF", "SVG", "PDF", "MAC", "WIN", "OS", "PC", "ADB", "TLS",
     "SSL", "DNS", "LAN", "WAN", "USB", "REVIVE_TP", "REVIVE_AD", "DARK_PAGE",
     "ASSET_DIR", "DARK_CARD", "DARK_LINE", "RUNNER_JS", "ZIZUO_DEV", "BG_BOTTOM",
-    "CARD_LINE", "ALIASES", "RAW", "PREFIX", "CHEST", "JUMP", "WORD", "KEY",
+    "CARD_LINE", "ALIASES", "RAW", "PREFIX", "JUMP", "WORD", "KEY",
     "MAX_COUNT", "FAST", "CENTER", "NO_GCOA", "NO_MAP", "NO_CORE", "NO_UNITS", "NO_",
     "SOLID",
 }
@@ -62,7 +61,8 @@ DEAD_NAMES = {
 
 # 映射里有的旧名，代码里只作为兜底默认值保留。
 # XRFZ 是引擎侧角色 ID 字段，不在任何 bundle 里出现，作为兜底保留。
-FALLBACK_NAMES = {"PLVT", "EFDX", "YLYI", "CLRB", "GUJG", "ADUX", "WUZI", "ZAVH", "XRFZ"}
+FALLBACK_NAMES = {"PLVT", "EFDX", "YLYI", "CLRB", "GUJG", "ADUX", "WUZI", "ZAVH",
+                  "XRFZ", "MKCS", "FYYQ"}
 
 
 def mapping_names() -> set[str]:
@@ -82,12 +82,6 @@ def mapping_names() -> set[str]:
                 out.add(value)
 
     walk(data.get("builds") or {})
-    for path in ROOT.glob("app/chest_aliases_*.json"):
-        try:
-            extra = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        walk(extra.get("aliases") or {})
     return out
 
 

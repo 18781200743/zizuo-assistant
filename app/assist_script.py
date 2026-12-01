@@ -1,7 +1,7 @@
-"""注入游戏页的 JS 运行时（红包 / 祈愿领取 / 小怪·BOSS 死亡后重进地图 / BOSS 金币）。
+"""注入游戏页的 JS 运行时（红包 / 小怪·BOSS 死亡后重进地图 / BOSS 金币）。
 
 为什么用 JS 注入而不是找图点击：
-    游戏是 Cocos Creator 的 H5 包，聊天红包、地图实体、祈愿全是页面里的 JS 对象。
+    游戏是 Cocos Creator 的 H5 包，聊天红包、地图实体全是页面里的 JS 对象。
     直接在页面里调用游戏自己的服务函数，比截图找图快一个数量级，也不会因为窗口
     拖动/缩放而错位。
 
@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 208
+RUNTIME_VERSION = 209
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 208
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 208;
+  const VERSION = 209;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -53,7 +53,7 @@ RUNTIME_JS = r"""
     try { if (typeof previous.stopAll === 'function') previous.stopAll(); } catch (_) { /* ignore */ }
     try { delete window.__zzAssist; } catch (_) { window.__zzAssist = undefined; }
   }
-  const TICK_MS = 250;        // 主循环间隔（地图/祈愿/复活等）
+  const TICK_MS = 250;        // 主循环间隔（地图/复活等）
   const RED_TICK_MS = 60;     // 红包专用高频轮询：尽量贴着 30~60ms 一帧
   const RETRY_MS = 3000;      // 解析失败的重试间隔
   const CLAIM_GAP_MS = 50;    // 两次领取之间的最小间隔，避免瞬间刷请求
@@ -122,7 +122,6 @@ RUNTIME_JS = r"""
     message: '',
     reg: null,
     ctx: null,
-    wishCtx: null,
     nextProbeAt: 0,
     mob: { enabled: false, seconds: 1, reason: '尚未开启' },
     boss: { enabled: false, seconds: 3, reason: '尚未开启' },
@@ -138,15 +137,6 @@ RUNTIME_JS = r"""
       // exactGreen：从领取返回的 JWTZ 里按自己的 PHKL 精确累加；exactCount>0 时优先显示
       exactGreen: 0, exactCount: 0, credit: Object.create(null),
       lastAmount: 0, amountError: '',
-    },
-    wish: {
-      enabled: false, reason: '尚未开启', claimed: 0,
-      // null 表示还没确认过；false 是游戏明确说当前角色/活动不可用（界面据此置灰）。
-      available: null, pending: false,
-      // 下一个到期槽位的服务器秒数；0 表示等下一轮查询。
-      dueAt: 0,
-      // 各槽位的服务器结束秒数，供界面本地倒计时。
-      waiting: [],
     },
     gold: { today: 0, date: '' },
     // 公会情报：查询我方/敌方据点驻守成员与三队总战力。
@@ -873,226 +863,6 @@ RUNTIME_JS = r"""
       svc.__zzRedHookId = token;
       state.red.hookId = token;
     } catch (_) { /* 钩子失败不影响轮询兜底 */ }
-  }
-
-  /* ------------------------------------------------------------------ *
-   * 三、祈愿领取：到期领取 → 确认槽位空出 → 把原英雄放回原槽位
-   *
-   * 和游戏自己的槽位面板走同一套服务：
-   *   * 不轮询：开启和每次到期各查询一次，等待期间只用游戏服务器时间本地倒计时；
-   *   * 只处理「搜索中到点」和「已完成」两种状态，其它槽位一概不碰；
-   *   * 领取后必须看到槽位变成空闲，再把原英雄放回并确认重新开始，否则停下。
-   * ------------------------------------------------------------------ */
-
-  const WISH_MIN_GAP_MS = 2000;  // 两次祈愿请求之间的最小间隔，避免到点后空转
-
-  /** 按映射定位祈愿服务与服务器时钟；名字对不上就明确报错，绝不乱调。 */
-  function wishContext() {
-    const map = mapping();
-    if (!map) {
-      state.missingMapping = true;
-      throw Error('该游戏版本（' + (state.build || '未知') + '）没有字段映射，需要补一条映射才能启用祈愿领取');
-    }
-    const cfg = map.wish;
-    if (!cfg) throw Error('该版本映射里还没有祈愿领取');
-    const cached = state.wishCtx;
-    if (cached && cached.build === state.build && cached.map === map) {
-      if (!hasMethod(cached.service, cfg.query) || !hasMethod(cached.service, cfg.claim) || !hasMethod(cached.service, cfg.put)) {
-        throw Error('祈愿服务入口已变化，请重新加载页面后再开启');
-      }
-      return cached;
-    }
-    const reg = registry();
-    const service = reg.get(cfg.service);
-    if (!service) throw Error('映射里的祈愿服务（' + cfg.service + '）在游戏里找不到，需要更新该版本的映射');
-    for (const key of [cfg.query, cfg.claim, cfg.put]) {
-      if (!hasMethod(service, key)) throw Error('祈愿服务缺少 ' + key + '，需要更新该版本的映射');
-    }
-    const model = cfg.model ? service[cfg.model] : service;
-    if (!model || typeof model !== 'object') throw Error('祈愿模型还没就绪，请进入游戏后重试');
-    if (!cfg.slots) throw Error('祈愿映射缺少槽位列表字段');
-
-    const clockCfg = cfg.clock || {};
-    let clock = null;
-    if (clockCfg.module && clockCfg.method) {
-      let clockModule = null;
-      try { clockModule = window.System.get('chunks:///_virtual/' + clockCfg.module + '.ts'); } catch (_) { clockModule = null; }
-      const exported = clockModule && clockModule[clockCfg.export || clockCfg.module];
-      const singleton = exported && exported[clockCfg.singleton || 'AWXW'];
-      if (singleton && typeof singleton[clockCfg.method] === 'function') {
-        clock = () => Number(singleton[clockCfg.method]());
-      }
-    }
-    if (!clock) throw Error('找不到游戏服务器时间，需要更新该版本的映射');
-
-    const status = cfg.statuses || {};
-    const statuses = [status.idle, status.searching, status.done];
-    if (statuses.some(value => !Number.isSafeInteger(value)) || new Set(statuses).size !== 3) {
-      throw Error('祈愿状态映射不可用，需要更新该版本的映射');
-    }
-    const ctx = {
-      build: state.build, map, cfg, service, model, clock,
-      fields: cfg.fields || {},
-      status: { idle: status.idle, searching: status.searching, done: status.done },
-      result: cfg.result || {},
-    };
-    state.wishCtx = ctx;
-    return ctx;
-  }
-
-  /** 当前槽位快照；编号重复或搜索中的时间不合理就直接停，避免错领到别的槽位。 */
-  function wishSlots(ctx) {
-    const list = ctx.model[ctx.cfg.slots];
-    if (!Array.isArray(list)) throw Error('祈愿槽位列表还没就绪，请重新开启祈愿领取');
-    const seen = new Set();
-    return list.map(record => {
-      const slot = {
-        id: record[ctx.fields.id],
-        hero: record[ctx.fields.hero],
-        status: record[ctx.fields.status],
-        start: record[ctx.fields.start],
-        end: record[ctx.fields.end],
-      };
-      if (!Number.isSafeInteger(slot.id) || slot.id <= 0 || seen.has(slot.id)) throw Error('祈愿槽位数据无效');
-      seen.add(slot.id);
-      // 只有搜索中/已完成才带英雄；空闲和未解锁槽位不去猜英雄，也不补时间。
-      if ((slot.status === ctx.status.searching || slot.status === ctx.status.done)
-        && (!Number.isSafeInteger(slot.hero) || slot.hero <= 0)) {
-        throw Error('祈愿槽位 ' + slot.id + ' 没有英雄，无法自动领取');
-      }
-      if (slot.status === ctx.status.searching
-        && (!Number.isFinite(slot.start) || slot.start < 0
-          || !Number.isFinite(slot.end) || slot.end <= slot.start)) {
-        throw Error('祈愿槽位 ' + slot.id + ' 的搜索时间无效');
-      }
-      return slot;
-    });
-  }
-
-  /** 原生回执必须是成功码：空回执也算失败，不能继续放入或重试领取。 */
-  function wishOk(ctx, response, action) {
-    const wrapper = ctx.result.wrapper;
-    const key = ctx.result.code;
-    if (!wrapper || !key) return;
-    const body = response && response[wrapper];
-    const code = body ? body[key] : undefined;
-    if (code !== ctx.result.success) {
-      throw Error(action + '失败（回执 ' + (code === undefined ? '空' : code) + '），请检查游戏后重新开启祈愿领取');
-    }
-  }
-
-  /** 用最新槽位算下一次到期时间，同时刷新界面要显示的槽位倒计时。 */
-  function wishPlan(ctx) {
-    const slots = wishSlots(ctx);
-    const active = slots.filter(slot => slot.status === ctx.status.searching || slot.status === ctx.status.done);
-    const waiting = active.filter(slot => slot.status === ctx.status.searching && slot.end > 0);
-    state.wish.waiting = waiting.map(slot => ({ id: slot.id, hero: slot.hero, end: slot.end }));
-    state.wish.dueAt = waiting.length ? Math.min.apply(null, waiting.map(slot => slot.end)) : 0;
-    return { slots: slots, active: active, waiting: waiting };
-  }
-
-  /** 一轮：查询 → 领取到期的槽位 → 把原英雄放回 → 重新算倒计时。 */
-  async function wishPass() {
-    const ctx = wishContext();
-    const cfg = ctx.cfg;
-    state.wish.pending = true;
-    state.wish.lastPassAt = now();
-    try {
-      state.wish.reason = '正在读取祈愿搜索时间…';
-      const response = await ctx.service[cfg.query]();
-      if (!state.wish.enabled) return;
-      if (!response) {
-        // 游戏在活动时间窗外会直接返回空值，这里并不是辅助出问题。
-        state.wish.available = false;
-        throw Error('祈愿活动当前未开放（不在开放时间内），请稍后再试');
-      }
-      wishOk(ctx, response, '读取祈愿');
-      if (cfg.available && hasMethod(ctx.service, cfg.available)) {
-        try { state.wish.available = !!ctx.service[cfg.available](); } catch (_) { /* 取不到就不据此置灰 */ }
-      }
-
-      const server = ctx.clock();
-      const plan = wishPlan(ctx);
-      if (!plan.active.length) throw Error('没有正在祈愿的英雄，请先在槽位放入英雄再开启');
-      const due = plan.active.filter(slot => slot.status === ctx.status.done
-        || (slot.end > 0 && slot.end <= server));
-
-      for (const slot of due) {
-        if (!state.wish.enabled) return;
-        // 等待期间槽位可能被手动取消或换过英雄，动手前再核对一次。
-        const latest = wishSlots(ctx).filter(item => item.id === slot.id)[0];
-        if (!latest || latest.status !== slot.status || latest.hero !== slot.hero) continue;
-        state.wish.reason = '正在领取槽位 ' + slot.id + ' 的祈愿…';
-        const claimed = await ctx.service[cfg.claim](slot.id);
-        if (!state.wish.enabled) return;
-        wishOk(ctx, claimed, '领取槽位 ' + slot.id);
-        state.wish.claimed += 1;
-        const emptied = wishSlots(ctx).filter(item => item.id === slot.id)[0];
-        if (!emptied || emptied.status !== ctx.status.idle) {
-          throw Error('槽位 ' + slot.id + ' 领取后状态已变化，已停止自动放入英雄');
-        }
-        state.wish.reason = '已领取，正在把英雄 ' + slot.hero + ' 放回槽位 ' + slot.id + '…';
-        const placed = await ctx.service[cfg.put](slot.id, slot.hero);
-        if (!state.wish.enabled) return;
-        wishOk(ctx, placed, '把英雄 ' + slot.hero + ' 放回槽位 ' + slot.id);
-        const again = wishSlots(ctx).filter(item => item.id === slot.id)[0];
-        if (!again || again.status !== ctx.status.searching || again.hero !== slot.hero
-          || !(again.end > ctx.clock())) {
-          throw Error('英雄 ' + slot.hero + ' 未确认重新祈愿，已停止，请检查槽位 ' + slot.id);
-        }
-      }
-
-      const final = wishPlan(ctx);
-      state.wish.reason = '正在等待 ' + final.waiting.length + ' 个祈愿完成；本次已领取 '
-        + state.wish.claimed + ' 次';
-    } finally {
-      state.wish.pending = false;
-    }
-  }
-
-  function wishStop(reason) {
-    state.wish.enabled = false;
-    state.wish.dueAt = 0;
-    state.wish.waiting = [];
-    state.wish.reason = reason || '已关闭';
-  }
-
-  function wishFail(cause) {
-    if (!state.wish.enabled) return;
-    wishStop('祈愿领取已停止：' + msgOf(cause));
-  }
-
-  function wishStart() {
-    if (state.wish.pending) throw Error('上一笔祈愿请求还没结束，请稍后再开启');
-    wishContext();
-    state.wish.enabled = true;
-    state.wish.claimed = 0;
-    state.wish.dueAt = 0;
-    state.wish.waiting = [];
-    state.wish.lastPassAt = 0;
-    state.wish.reason = '正在检查祈愿功能与权限，并读取搜索时间…';
-    void wishPass().catch(wishFail);
-  }
-
-  /** 到点才动手；等待期间只读服务器时间，不发请求。 */
-  function tickWish() {
-    if (!state.wish.enabled || state.wish.pending) return;
-    if (now() - state.wish.lastPassAt < WISH_MIN_GAP_MS) return;
-    let ctx = null;
-    let server = 0;
-    try {
-      ctx = wishContext();
-      server = ctx.clock();
-    } catch (cause) {
-      wishFail(cause);
-      return;
-    }
-    if (!Number.isFinite(server) || server <= 0) {
-      wishFail('祈愿服务器时间无效，请重新开启');
-      return;
-    }
-    if (state.wish.dueAt > 0 && server < state.wish.dueAt) return;
-    void wishPass().catch(wishFail);
   }
 
   /* ------------------------------------------------------------------ *
@@ -6897,9 +6667,7 @@ RUNTIME_JS = r"""
     // 红包领取由 RED_TICK_MS 的专用定时器跑；这里只负责跨天清零
     try { rollRedDay(); } catch (_) { /* ignore */ }
 
-    // 祈愿不依赖红包服务是否可用，单独跑，互不影响。
-    try { tickWish(); } catch (cause) { state.wish.reason = '祈愿异常：' + msgOf(cause); }
-    // 地图同理：红包/祈愿都不可用时，打怪重进地图照样能跑。
+    // 地图同理：红包不可用时，打怪重进地图照样能跑。
     try { tickMap(); } catch (cause) {
       const text = msgOf(cause);
       // 重进地图的加载窗口里实体世界会短暂不可用，这不算失败，别把状态刷成报错
@@ -6929,7 +6697,6 @@ RUNTIME_JS = r"""
     state.nextProbeAt = now() + RETRY_MS;
     state.build = state.build || detectBuild();
     state.ctx = null;
-    state.wishCtx = null;
     try {
       resolve();
       state.ready = true;
@@ -7038,14 +6805,6 @@ RUNTIME_JS = r"""
         lastCode: red.lastCode || 0,
         failReason: red.failReason || '',
       },
-      wish: {
-        enabled: state.wish.enabled,
-        available: state.wish.available,
-        reason: state.wish.reason,
-        claimed: state.wish.claimed,
-        pending: state.wish.pending,
-        slots: state.wish.waiting.slice(0, 8),
-      },
       gold: { today: state.gold.today, date: state.gold.date },
       revive: {
         log: (state.revive.log || []).slice(-8),
@@ -7129,7 +6888,6 @@ RUNTIME_JS = r"""
     if (feature === 'stopAll') {
       state.red.enabled = false;
       state.red.reason = '已关闭';
-      wishStop('已关闭');
       mapStop('已关闭');
       for (const name of ['damage', 'shield', 'vision', 'cooldown']) {
         try { stopCombat(name); } catch (_) { /* 单项失败不影响其它 */ }
@@ -7403,20 +7161,6 @@ RUNTIME_JS = r"""
       };
     }
 
-    if (feature === 'wish') {
-      if (!value) {
-        wishStop('已关闭');
-        return { ok: true, message: '祈愿领取已关闭' };
-      }
-      try {
-        wishStart();
-      } catch (cause) {
-        wishStop('未开启：' + msgOf(cause));
-        return { ok: false, message: msgOf(cause) };
-      }
-      return { ok: true, message: '祈愿领取已开启：到期会自动领取并把原英雄放回原槽位' };
-    }
-
     return { ok: false, message: '未知功能：' + String(feature) };
   }
 
@@ -7469,20 +7213,6 @@ RUNTIME_JS = r"""
       }
     } catch (cause) {
       out.error = msgOf(cause);
-    }
-    try {
-      const wish = wishContext();
-      out.wish = {
-        service: wish.cfg.service,
-        statuses: wish.status,
-        clock: wish.clock(),
-        slots: wishSlots(wish).map(slot => ({ id: slot.id, hero: slot.hero, status: slot.status, end: slot.end })),
-        available: state.wish.available,
-        enabled: state.wish.enabled,
-        reason: state.wish.reason,
-      };
-    } catch (cause) {
-      out.wish = { error: msgOf(cause) };
     }
     try {
       const ctx = mapContext();

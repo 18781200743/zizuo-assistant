@@ -39,7 +39,6 @@ pyinstaller --noconfirm --clean --windowed \
   --add-data "app/assist_mapping.json:app" \
   --add-data "app/instructions.json:app" \
   --add-data "app/commands_presets.json:app" \
-  --add-data "app/chest_aliases_4758a.json:app" \
   --add-data "app/automation_config.json:app" \
   --add-data "app/assets:app/assets" \
   main.py

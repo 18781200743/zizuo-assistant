@@ -1969,8 +1969,8 @@ class AppUI:
             wraplength=200,
         ).grid(row=4, column=1, columnspan=4, sticky=tk.W, padx=(8, 0), pady=(8, 0))
 
-        # ---------- 红包 / 祈愿 ----------
-        free = ttk.LabelFrame(parent, text="红包 / 祈愿", padding=6)
+        # ---------- 红包 ----------
+        free = ttk.LabelFrame(parent, text="红包", padding=6)
         free.columnconfigure(4, weight=1)
 
         ttk.Label(free, text="快速抢红包").grid(row=0, column=0, sticky=tk.W)
@@ -2656,7 +2656,7 @@ class AppUI:
             text=(
                 "一行一条指令，# 开头是注释。支持：移动(方向或角度,秒) / 等待(秒) / "
                 "点击(X%,Y%) / 滚轮(上|下|左|右,量[,X%,Y%]) / 传送(章节,地图[,大陆]，不用先回城) / "
-                "回城() / 采集(目标) / 开宝箱([个数][,普通|双倍]) / 跳转(槽位) / 停止()"
+                "回城() / 采集(目标) / 跳转(槽位) / 停止()"
             ),
             foreground="#6b7280",
             wraplength=430,

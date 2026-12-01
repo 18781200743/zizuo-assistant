@@ -41,7 +41,7 @@ def load_sync_presets() -> List[Dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         content = str(item.get("content") or "").strip()
-        if not content:
+        if not content or "开宝箱" in content:
             continue
         rows.append(
             {
