@@ -469,6 +469,10 @@
     }
     setOn("fMob", mob.enabled, "开启");
     setOn("fBoss", boss.enabled, "开启");
+    var chest = state.chest || {};
+    setOn("fChest", chest.enabled, "开启");
+    var chestStatusEl = $("chestStatus");
+    if (chestStatusEl) chestStatusEl.textContent = chest.reason || "尚未开启";
     var combat = state.combat || {};
     setOn("fDmg", (combat.damage || {}).enabled, "开启");
     setOn("fShield", (combat.shield || {}).enabled, "开启");
@@ -1488,11 +1492,63 @@
         toggle("redPacket");
       });
     };
+    function readReviveTiming() {
+      function num(id, def, min, max) {
+        var el = $(id);
+        var v = def;
+        try { v = parseInt(el && el.value, 10); } catch (e) { v = def; }
+        if (!isFinite(v)) v = def;
+        v = Math.max(min, Math.min(max, v));
+        if (el) el.value = String(v);
+        return v;
+      }
+      return {
+        scanMs: num("reviveScanMs", 100, 30, 1000),
+        memkMs: num("reviveMemkMs", 800, 0, 5000),
+        cooldownMs: num("reviveCooldownMs", 500, 0, 5000)
+      };
+    }
+    function saveReviveTiming(t) {
+      try {
+        localStorage.setItem("zz_revive_scan_ms", String(t.scanMs));
+        localStorage.setItem("zz_revive_memk_ms", String(t.memkMs));
+        localStorage.setItem("zz_revive_cooldown_ms", String(t.cooldownMs));
+      } catch (e) { /* ignore */ }
+    }
+    function applyReviveTiming() {
+      var t = readReviveTiming();
+      saveReviveTiming(t);
+      if (state && state.revive && state.revive.enabled) {
+        send("revive", {
+          mode: "tp", delay: 0,
+          scanMs: t.scanMs, memkMs: t.memkMs, cooldownMs: t.cooldownMs
+        });
+        flashRevive("已应用");
+      }
+      return t;
+    }
+    try {
+      var savedScan = localStorage.getItem("zz_revive_scan_ms");
+      var savedMemk = localStorage.getItem("zz_revive_memk_ms");
+      var savedCooldown = localStorage.getItem("zz_revive_cooldown_ms");
+      if (savedScan !== null && $("reviveScanMs")) $("reviveScanMs").value = savedScan;
+      if (savedMemk !== null && $("reviveMemkMs")) $("reviveMemkMs").value = savedMemk;
+      if (savedCooldown !== null && $("reviveCooldownMs")) $("reviveCooldownMs").value = savedCooldown;
+    } catch (e) { /* ignore */ }
+    ["reviveScanMs", "reviveMemkMs", "reviveCooldownMs"].forEach(function (id) {
+      var el = $(id);
+      if (el) el.onchange = function () { applyReviveTiming(); };
+    });
     $("fRevive").onclick = function () {
       withAccess("复活 / 闪现", function () {
         var on = !!(state && state.revive && state.revive.enabled);
         revivePendingUntil = Date.now() + 1500;
-        send("revive", on ? 0 : { mode: "tp", delay: 0 });
+        var timing = readReviveTiming();
+        saveReviveTiming(timing);
+        send("revive", on ? 0 : {
+          mode: "tp", delay: 0,
+          scanMs: timing.scanMs, memkMs: timing.memkMs, cooldownMs: timing.cooldownMs
+        });
         var btn = $("fRevive");
         if (btn) {
           btn.classList.toggle("on", !on);
@@ -1509,6 +1565,10 @@
     };
     $("fMob").onclick = function () { toggle("mob"); };
     $("fBoss").onclick = function () { toggle("boss"); };
+    var chestBtn = $("fChest");
+    if (chestBtn) chestBtn.onclick = function () {
+      withAccess("地图 / 红包", function () { toggle("chest"); });
+    };
     var refreshMonstersBtn = $("fRefreshMonsters");
     if (refreshMonstersBtn) refreshMonstersBtn.onclick = function () {
       withAccess("复活 / 闪现", refreshMonsterList);
@@ -1708,7 +1768,7 @@
       try { localStorage.setItem(CMD_KEY, content); } catch (e) { /* ignore */ }
     }
 
-    var CMD_CATEGORY_NAMES = { 1: "采集", 2: "日常", 3: "其他", 5: "刷怪" };
+    var CMD_CATEGORY_NAMES = { 1: "采集", 2: "日常", 3: "其他", 4: "刷怪", 5: "刷怪" };
     var cmdCategory = $("cmdCategory");
     var cmdPreset = $("cmdPreset");
     var cmdPresets = [];
@@ -1908,7 +1968,96 @@
     refreshCmdSlots();
     refreshCmdPresetOptions();
 
-    function startCmd() {
+    var cmdConvertMode = false;
+    var cmdConvertSource = "";
+
+    function coordText(value) {
+      var n = Number(value);
+      if (!isFinite(n)) n = 0;
+      return String(Math.round(n));
+    }
+
+    function convertToCoords(content, records) {
+      var lines = String(content || "").split(/\r?\n/);
+      var out = [];
+      var index = 0;
+      lines.forEach(function (raw) {
+        var line = raw.trim();
+        if (!line) { out.push(raw); return; }
+        if (line.charAt(0) === "#" || line.indexOf("//") === 0) { out.push(raw); return; }
+        if (/^移动\s*[（(]/.test(line)) return;
+        if (/^采集\s*[（(]/.test(line)) {
+          var m = /^采集\s*[（(](.*?)[）)]/.exec(line);
+          var keyword = (m && m[1] ? m[1].trim() : "活动") || "活动";
+          if (index < records.length) {
+            var rec = records[index++] || {};
+            out.push(keyword && keyword !== "活动"
+              ? "采集坐标(" + coordText(rec.x) + "," + coordText(rec.y) + "," + keyword + ")"
+              : "采集坐标(" + coordText(rec.x) + "," + coordText(rec.y) + ")");
+          } else {
+            out.push(raw);
+          }
+          return;
+        }
+        if (/^等待\s*[（(]/.test(line)) {
+          if (index < records.length) {
+            var waitRec = records[index++] || {};
+            out.push("采集坐标(" + coordText(waitRec.x) + "," + coordText(waitRec.y) + ")");
+          } else {
+            out.push(raw);
+          }
+          return;
+        }
+        out.push(raw);
+      });
+      return out.join("\n").trim();
+    }
+
+    function saveConvertedCoords(records, source) {
+      cmdConvertMode = false;
+      if (!records || !records.length) {
+        cmdStatus("没有记录到采集坐标，未转换");
+        return;
+      }
+      var converted = convertToCoords(source, records);
+      if (!converted) { cmdStatus("转换失败：脚本为空"); return; }
+      var defaultSlot = 0;
+      for (var i = 0; i < cmdSlots.length; i += 1) {
+        if (i !== cmdActive && !String((cmdSlots[i] && cmdSlots[i].content) || "").trim()) {
+          defaultSlot = i;
+          break;
+        }
+      }
+      var slotText = window.prompt(
+        "保存坐标版到槽位（1-" + CMD_SLOT_COUNT + "）", String(defaultSlot + 1)
+      );
+      if (slotText === null) { cmdStatus("已取消保存（转换结果未保存）"); return; }
+      var slotNo = Math.round(Number(slotText));
+      if (!isFinite(slotNo) || slotNo < 1 || slotNo > CMD_SLOT_COUNT) {
+        cmdStatus("槽位编号无效，未保存");
+        return;
+      }
+      var index = slotNo - 1;
+      if (index === cmdActive || String((cmdSlots[index] && cmdSlots[index].content) || "").trim()) {
+        if (!window.confirm("槽位 " + slotNo + " 已有脚本，确定覆盖吗？")) return;
+      }
+      var title = cmdSlotTitle(source) || "坐标版";
+      if (title.indexOf("（坐标版）") < 0) title += "（坐标版）";
+      var name = window.prompt("脚本名称", title);
+      if (name === null) { cmdStatus("已取消保存"); return; }
+      name = String(name || "").trim() || title;
+      cmdSlots[index] = { title: name, content: converted };
+      cmdActive = index;
+      cmdPresetLoaded = false;
+      cmdCategoryId = -1;
+      refreshCmdCategoryOptions();
+      refreshCmdSlots();
+      refreshCmdPresetOptions();
+      saveCmdSlots();
+      cmdStatus("已保存为槽位 " + slotNo + "：" + name);
+    }
+
+    function startCmd(record) {
       if (!game) { cmdStatus("先打开游戏"); return; }
       if (!injected) { cmdStatus("游戏还没连上，等状态变成已注入再试"); return; }
       if (!build || !(window.ZZ_MAPPING && window.ZZ_MAPPING.builds && window.ZZ_MAPPING.builds[build])) {
@@ -1918,7 +2067,7 @@
       saveEditorToSlot();
       cmdPresetLoaded = false;
       saveCmdSlots();
-      var payload = { slots: {}, start: cmdActive + 1 };
+      var payload = { slots: {}, start: cmdActive + 1, recordCoords: !!record };
       cmdSlots.forEach(function (slot, index) {
         var text = String((slot && slot.content) || "");
         if (text.trim()) payload.slots[index + 1] = text;
@@ -1926,10 +2075,12 @@
       var content = cmdText ? cmdText.value : "";
       if (!content.trim()) { cmdStatus("先写点指令"); return; }
       if (!payload.slots[payload.start]) { cmdStatus("当前槽位是空的"); return; }
+      cmdConvertMode = !!record;
+      cmdConvertSource = content;
       if (!runnerSource) {
         cmdStatus("正在准备运行命令组件…");
         loadRunnerSource(function () {
-          if (runnerSource) startCmd();
+          if (runnerSource) startCmd(record);
           else cmdStatus("运行命令组件加载失败");
         });
         return;
@@ -1965,12 +2116,22 @@
           return;
         }
         if (st.error) cmdStatus("运行结束：" + st.error);
-        else cmdStatus("运行结束");
+        else cmdStatus(st.result || "运行结束");
+        if (cmdConvertMode) {
+          if (st.error) {
+            cmdConvertMode = false;
+            cmdStatus("运行结束：" + st.error);
+          } else {
+            saveConvertedCoords(st.recordedCoords || [], cmdConvertSource);
+          }
+        }
       });
     }
 
     var cmdRun = $("cmdRun");
-    if (cmdRun) cmdRun.onclick = startCmd;
+    if (cmdRun) cmdRun.onclick = function () { startCmd(false); };
+    var cmdConvert = $("cmdConvert");
+    if (cmdConvert) cmdConvert.onclick = function () { startCmd(true); };
     var cmdStop = $("cmdStop");
     if (cmdStop) cmdStop.onclick = function () {
       gameRpcJson("runStop", {}, function () { /* ignore */ });

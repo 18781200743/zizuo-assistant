@@ -15,6 +15,10 @@ DEFAULT_ASSIST: Dict[str, Any] = {
     "boss_seconds": 3,
     # 红包扫描间隔（毫秒，10-1000）：越小越快，注意风控
     "red_interval_ms": 20,
+    # 自动宝箱：每 8 秒检查当前地图的 BOSS 掉落宝箱并自动开箱
+    "chest_enabled": False,
+    # 解锁迷雾：隐藏当前地图的雾层（客户端显示，不改服务器数据）
+    "fog_enabled": False,
     # 开关状态：重启工具后自动恢复（以前重启就变「已关闭」）
     "mob_enabled": False,
     "boss_enabled": False,
@@ -29,14 +33,17 @@ DEFAULT_ASSIST: Dict[str, Any] = {
     "damage_value": 2,
     "vision_mode": -1,
     "cooldown_seconds": 3,
-    # 快速复活：mode = item 道具 / ad 广告 / camp 放弃回城；delay 秒
+    # 快速复活：mode = item 道具 / ad 广告 / tp 传送回营地；delay 秒
     "revive_mode": "tp",
     "revive_delay": 0.5,
+    # 快速复活检测间隔（毫秒，30-1000）：越小发现倒地越快，CPU 略高
+    "revive_scan_ms": 100,
+    # 调 MEMK 后等它原地复活的时长（毫秒，0-5000）：0 = 不等待直接走营地
+    "revive_memk_ms": 800,
+    # 每次复活完成后的冷却（毫秒，0-5000）：期间新倒地先不处理，避免连发
+    "revive_cooldown_ms": 500,
     # 自动复活开关：重启助手后按这里恢复（之前重启一律被关掉）
     "revive_enabled": False,
-    # 单英雄复活：倒地多少秒后动手；hero_revive_mode = item / ad / campfly
-    "hero_revive_seconds": 1,
-    "hero_revive_mode": "item",
     # BOSS 判定：怪物名包含这些关键字；也可以直接用怪物编号
     "boss_keywords": ["BOSS", "Boss", "boss", "首领", "魔王", "君主", "领主", "大魔王"],
     "boss_ids": [],
@@ -76,7 +83,7 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
             if key not in value:
                 continue
             item = value[key]
-            if key in ("mob_enabled", "boss_enabled", "revive_enabled"):
+            if key in ("mob_enabled", "boss_enabled", "revive_enabled", "chest_enabled", "fog_enabled"):
                 data[key] = bool(item)
             elif key in ("mob_seconds", "boss_seconds"):
                 try:
@@ -99,28 +106,30 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
                     data[key] = max(0.0, min(10.0, float(item)))
                 except (TypeError, ValueError):
                     continue
-            elif key == "hero_revive_seconds":
+            elif key == "revive_scan_ms":
                 try:
-                    data[key] = max(1.0, min(60.0, float(item)))
+                    data[key] = max(30, min(1000, int(round(float(item)))))
                 except (TypeError, ValueError):
                     continue
-            elif key == "hero_revive_mode":
-                text = str(item or "").strip().lower()
-                # timer = 本地改复活倒计时，实测会被服务端抓，直接迁到服务器复活
-                if text == "timer":
-                    text = "item"
-                if text in ("item", "ad", "campfly"):
-                    data[key] = text
+            elif key == "revive_memk_ms":
+                try:
+                    data[key] = max(0, min(5000, int(round(float(item)))))
+                except (TypeError, ValueError):
+                    continue
+            elif key == "revive_cooldown_ms":
+                try:
+                    data[key] = max(0, min(5000, int(round(float(item)))))
+                except (TypeError, ValueError):
+                    continue
             elif key == "blink_target":
                 if isinstance(item, str):
                     data[key] = item.strip()[:40]
             elif key == "revive_mode":
                 text = str(item or "").strip().lower()
-                # 旧的「放弃回城」(camp/free) 统一迁成更快、同样免费的「传送回营地」
-                # 免费优先：旧模式统一成「传送回营地复活」
-                if text in ("camp", "free", "instant"):
+                # 旧的「放弃回城 / 回营地并飞回 / 原地立即」统一迁成免费、更快的「传送回营地」
+                if text in ("camp", "free", "instant", "campfly"):
                     text = "tp"
-                if text in ("tp", "instant", "item", "ad", "campfly"):
+                if text in ("tp", "item", "ad"):
                     data[key] = text
             elif key == "vision_mode":
                 try:

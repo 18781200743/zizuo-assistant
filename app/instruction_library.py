@@ -282,6 +282,75 @@ def _normalize_line(line: str) -> str:
     )
 
 
+def _coord_text(value: Any) -> str:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return "0"
+    return str(int(round(num)))
+
+
+def convert_to_coords(content: str, records: List[Any]) -> str:
+    """把「移动 + 采集(活动)」脚本转成「采集坐标(x,y)」脚本。
+
+    records 是每次执行采集时记录的坐标，按采集出现顺序对应。
+    移动行被删掉，其他命令（传送/回城/停止/点击/等待等）保留。
+    """
+    lines = (content or "").splitlines()
+    out: List[str] = []
+    index = 0
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            out.append(raw)
+            continue
+        if line.startswith("#") or line.startswith("//"):
+            out.append(raw)
+            continue
+        if re.match(r"^移动\s*[（(]", line):
+            continue
+        if re.match(r"^采集\s*[（(]", line):
+            match = re.match(r"^采集\s*[（(](.*?)[）)]", line)
+            keyword = (match.group(1).strip() if match else "活动") or "活动"
+            if index < len(records):
+                record = records[index]
+                index += 1
+                if isinstance(record, dict):
+                    x = record.get("x")
+                    y = record.get("y")
+                elif isinstance(record, (list, tuple)) and len(record) >= 2:
+                    x, y = record[0], record[1]
+                else:
+                    x = y = 0
+                if keyword and keyword != "活动":
+                    out.append(
+                        "采集坐标(%s,%s,%s)"
+                        % (_coord_text(x), _coord_text(y), keyword)
+                    )
+                else:
+                    out.append("采集坐标(%s,%s)" % (_coord_text(x), _coord_text(y)))
+            else:
+                out.append(raw)
+            continue
+        if re.match(r"^等待\s*[（(]", line):
+            if index < len(records):
+                record = records[index]
+                index += 1
+                if isinstance(record, dict):
+                    x = record.get("x")
+                    y = record.get("y")
+                elif isinstance(record, (list, tuple)) and len(record) >= 2:
+                    x, y = record[0], record[1]
+                else:
+                    x = y = 0
+                out.append("采集坐标(%s,%s)" % (_coord_text(x), _coord_text(y)))
+            else:
+                out.append(raw)
+            continue
+        out.append(raw)
+    return "\n".join(out).strip()
+
+
 def parse_script(content: str) -> List[Dict[str, Any]]:
     """把脚本拆成一行一步；# 开头是注释，空行忽略。"""
     steps: List[Dict[str, Any]] = []

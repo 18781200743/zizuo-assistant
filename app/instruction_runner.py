@@ -56,6 +56,14 @@ COLLECT_IDLE_MS = 5000
 COLLECT_MAX_WAIT = 15.0
 # 允许把“上一条移动步骤里已经开始、刚结算完”的采集算进来。
 COLLECT_LOOKBACK_MS = 15000
+# 采集瞬移：一次最多处理多少个、整体超时、先传到物品旁边多远、每次等待多久
+COLLECT_TELEPORT_TOTAL = 300.0
+COLLECT_TELEPORT_MAX = 20
+COLLECT_APPROACH = 110
+COLLECT_WAIT = 15.0
+COLLECT_BOSS_RADIUS = 500
+# 刚传送到新地图时，活动物可能还没加载出来；没找到就先等一会儿再扫。
+COLLECT_SCAN_WAIT = 8.0
 
 
 def _config_path() -> Path:
@@ -593,6 +601,259 @@ def _js_collect_watch(mapping: Dict[str, Any]) -> str:
 """ % _js(mapping)
 
 
+def _boss_words(mapping: Dict[str, Any]) -> List[str]:
+    build = (mapping.get("builds") or {}).get(mapping.get("current") or "", {})
+    words = build.get("bossKeywords")
+    if not isinstance(words, list):
+        words = []
+    words = [str(word) for word in words if str(word).strip()]
+    if not words:
+        words = ["BOSS", "Boss", "boss", "首领", "魔王", "君主", "领主", "大魔王"]
+    return words
+
+
+def _js_collect_target(
+    mapping: Dict[str, Any],
+    words: List[str],
+    skip: List[List[float]],
+    activity: bool = False,
+    daily_words: Optional[List[str]] = None,
+) -> str:
+    """找出当前地图上「可见、可采集、附近没有 BOSS」的最近采集物（用节点 local position）。"""
+    if daily_words is None:
+        daily_words = list(DAILY_DROP_WORDS)
+    return r"""
+(function(){
+  try{
+    var m = %s;
+    var b = (m.builds || {})[m.current] || {};
+    var mc = b.map || {};
+    var ct = b.collect || {};
+    var holder = window[mc.holder || 'LNRV'];
+    var scene = window.cc && window.cc.director && window.cc.director.getScene();
+    if(!holder || !scene) return JSON.stringify({error:'no game'});
+    var view = holder[mc.scene || 'WCPY'];
+    var player = view && view.ZSQK && typeof view.ZSQK.QFJJ === 'function' ? view.ZSQK.QFJJ() : null;
+    var core = holder[mc.core || 'CYBM'];
+    var mgr = core && typeof core[mc.manager || 'IVCD'] === 'function' ? core[mc.manager || 'IVCD']() : null;
+    var units = mgr && typeof mgr[mc.container || 'NNOO'] === 'function' ? mgr[mc.container || 'NNOO']() : null;
+    if(!player || !units) return JSON.stringify({error:'no units'});
+    var layer = null;
+    (function w(n){ if(n.name === 'unitLayer') layer = n; var ks = n.children || []; for(var i=0;i<ks.length;i++) w(ks[i]); })(scene);
+    if(!layer) return JSON.stringify({error:'no layer'});
+    var nodes = [];
+    var ks = layer.children || [];
+    for(var i=0;i<ks.length;i++){
+      var n = ks[i];
+      if(n && n.activeInHierarchy && /^(MaterialUnit|StaticUnit)/.test(String(n.name || ''))) nodes.push(n);
+    }
+    var words = %s;
+    var skip = %s;
+    var bossWords = %s;    var activityOnly = %s;
+    var dailyWords = %s;
+    var gen = ct.serviceGen || 'DYCU';
+    var services = null;
+    try {
+      var pairs = [...System.entries()];
+      for (var i = 0; i < pairs.length; i += 1) {
+        var ex = pairs[i][1];
+        var bag = ex && ex[gen];
+        if (bag && bag[mc.holder || 'GCOA'] === holder) { services = bag; break; }
+      }
+    } catch (e) { services = null; }
+    var itemModule = services && services[ct.itemModule || 'AHWN'];
+    var parse = itemModule && itemModule[ct.dropParse || 'TEHJ'];
+    var attrKey = ct.attribute || 'TKWM';
+    var dropKey = ct.drops || 'SZSN';
+    var nameKey = ct.itemName || 'FKAZ';
+    function dropNames(u) {
+      var out = [];
+      try {
+        var attr = u[attrKey];
+        var base = attr && attr[dropKey];
+        if (!base || typeof base.length !== 'number') return out;
+        for (var i = 0; i < base.length; i += 1) {
+          var raw = base[i], item = raw;
+          try { if (parse) item = parse(raw); } catch (e) { item = raw; }
+          var nm = '';
+          try { if (item && typeof item[nameKey] === 'function') nm = String(item[nameKey]()); } catch (e) {}
+          if (nm) out.push(nm);
+        }
+      } catch (e) {}
+      return out;
+    }
+    function skipped(x, y){
+      for(var i=0;i<skip.length;i++){ if(Math.abs(skip[i][0]-x) < 3 && Math.abs(skip[i][1]-y) < 3) return true; }
+      var done = window.__zzCollectDone || [];
+      for(var j=0;j<done.length;j++){ if(Math.abs(done[j][0]-x) < 3 && Math.abs(done[j][1]-y) < 3) return true; }
+      return false;
+    }
+    var all = [];
+    units[mc.each || 'FPHD'](function(i, u){ if(u) all.push(u); return false; });
+    function bossNear(x, y){
+      for(var i=0;i<all.length;i++){
+        var u = all[i];
+        if(!u) continue;
+        if(String(u.ZWSH || '') !== 'Monster') continue;
+        var name = String((u.VIXF && u.VIXF.name) || '');
+        var hit = false;
+        for(var j=0;j<bossWords.length;j++){ if(name.indexOf(bossWords[j]) >= 0){ hit = true; break; } }
+        if(!hit) continue;
+        var q = null; try{ q = u.QFJJ ? u.QFJJ() : null; }catch(e){ q = null; }
+        if(!q || !isFinite(q.x) || !isFinite(q.y)) q = { x: Number(u.ADUX), y: Number(u.WUZI) };
+        if(!q || !isFinite(q.x) || !isFinite(q.y)) continue;
+        if(Math.hypot(q.x - x, q.y - y) <= %d) return true;
+      }
+      return false;
+    }
+    var best = null;
+    var bossSkip = 0;
+    units[mc.each || 'FPHD'](function(i, u){
+      if(!u) return false;
+      var isC = false; try{ isC = typeof u[ct.isCollect || 'RSUX'] === 'function' && !!u[ct.isCollect || 'RSUX'](); }catch(e){}
+      if(!isC) return false;
+      var isH = false; try{ isH = typeof u[ct.isHero || 'JOJN'] === 'function' && !!u[ct.isHero || 'JOJN'](); }catch(e){}
+      if(isH) return false;
+      var q = null; try{ q = u.QFJJ ? u.QFJJ() : null; }catch(e){ q = null; }
+      if(!q || !isFinite(q.x) || !isFinite(q.y)) q = { x: Number(u.ADUX), y: Number(u.WUZI) };
+      if(!q || !isFinite(q.x) || !isFinite(q.y)) return false;
+      if(skipped(q.x, q.y)) return false;
+      var name = String((u.VIXF && u.VIXF.name) || '');
+      var dropList = dropNames(u);
+      var names = [name].concat(dropList);
+      if(activityOnly){
+        // 采集(活动)：只看“掉落物品名”里有没有非日常资源，避免把地图点名字算进去。
+        var hasActivity = false;
+        for(var z=0;z<dropList.length;z++){
+          var isDaily = false;
+          for(var d=0;d<dailyWords.length;d++){
+            if(String(dropList[z]).indexOf(dailyWords[d]) >= 0){ isDaily = true; break; }
+          }
+          if(!isDaily){ hasActivity = true; break; }
+        }
+        if(!hasActivity) return false;
+      } else if(words.indexOf('*') < 0){
+        var ok = false;
+        for(var w=0;w<words.length;w++){
+          for(var z2=0;z2<names.length;z2++){ if(String(names[z2]).indexOf(words[w]) >= 0){ ok = true; break; } }
+          if(ok) break;
+        }
+        if(!ok) return false;
+      }
+      var node = null;
+      for(var j=0;j<nodes.length;j++){
+        var p = nodes[j].position;
+        if(Math.abs(p.x - q.x) < 2 && Math.abs(p.y - q.y) < 2){ node = nodes[j]; break; }
+      }
+      // 服务端下发为“可采集”的单位就直接用它的坐标；有些活动物品没有可见节点。
+      if(bossNear(q.x, q.y)){ bossSkip += 1; return false; }
+      var d = Math.hypot(q.x - player.x, q.y - player.y);
+      if(!best || d < best.d) best = { x:q.x, y:q.y, d:d, name:name, pid:(u.VIXF && u.VIXF.pointID) || '', node:node?String(node.name || ''):'', hasNode:!!node, eid:Number(u.GPVD) || 0 };
+      return false;
+    });
+    // 活动物通常对应静态点位表里的一条“XX初始点位”记录，用坐标反查活动名（如“希腊神殿”）。
+    var group = '';
+    if(best && activityOnly){
+      try{
+        var mapView = view && view[mc.mapView || 'KBCW'];
+        var B = mapView && mapView.BIAY;
+        var arr = B && B.UDUU && B.UDUU.objects;
+        if(arr){
+          for(var gi=0; gi<arr.length; gi++){
+            var po = arr[gi];
+            if(!po) continue;
+            if(String(po.pointID || '').indexOf('server') !== 0) continue;
+            var pn = String(po.name || '');
+            if(pn.indexOf('初始点位') < 0) continue;
+            if(Math.abs(Number(po.x) - best.x) < 5 && Math.abs(Number(po.y) - best.y) < 5){
+              group = pn.split('初始点位')[0];
+              break;
+            }
+          }
+        }
+      }catch(e){ group = ''; }
+    }
+    return JSON.stringify({ player:{x:player.x,y:player.y}, best:best, group:group, bossSkip:bossSkip, nodes:nodes.length });
+  }catch(e){ return JSON.stringify({error:String((e && e.stack) || e)}); }
+})()
+""" % (
+        _js(mapping),
+        json.dumps(words, ensure_ascii=False),
+        json.dumps(skip),
+        json.dumps(_boss_words(mapping), ensure_ascii=False),
+        "true" if activity else "false",
+        json.dumps(list(daily_words), ensure_ascii=False),
+        COLLECT_BOSS_RADIUS,
+    )
+
+
+def _js_collect_alive(x: float, y: float) -> str:
+    return r"""
+(function(){
+  try{
+    var scene = window.cc && window.cc.director && window.cc.director.getScene();
+    if(!scene) return 1;
+    var layer = null;
+    (function w(n){ if(n.name === 'unitLayer') layer = n; var ks = n.children || []; for(var i=0;i<ks.length;i++) w(ks[i]); })(scene);
+    if(!layer) return 1;
+    var ks = layer.children || [];
+    for(var i=0;i<ks.length;i++){
+      var n = ks[i];
+      if(!n || !n.activeInHierarchy) continue;
+      if(!/^(MaterialUnit|StaticUnit)/.test(String(n.name || ''))) continue;
+      var p = n.position;
+      if(Math.abs(p.x - %s) < 3 && Math.abs(p.y - %s) < 3) return 1;
+    }
+    return 0;
+  }catch(e){ return 1; }
+})()
+""" % (float(x), float(y))
+
+
+def _js_activity_static(mapping: Dict[str, Any], section: int, group: str) -> str:
+    """从地图静态点位表里取出当前活动/当前地图的全部初始点位。"""
+    return r"""
+(function(){
+  try{
+    var m = %s;
+    var b = (m.builds || {})[m.current] || {};
+    var mc = b.map || {};
+    var holder = window[mc.holder || 'LNRV'];
+    var scene = holder && holder[mc.scene || 'WCPY'];
+    var view = scene && scene[mc.mapView || 'KBCW'];
+    var B = view && view.BIAY;
+    var arr = B && B.UDUU && B.UDUU.objects;
+    if(!arr) return JSON.stringify({error:'no point table'});
+    var section = %d;
+    var group = %s;
+    var player = null;
+    try{ player = scene.ZSQK.QFJJ(); }catch(e){ player = null; }
+    var out = [];
+    for(var i=0;i<arr.length;i++){
+      var o = arr[i];
+      if(!o) continue;
+      var pid = String(o.pointID || '');
+      if(pid.indexOf('server') !== 0) continue;
+      var name = String(o.name || '');
+      if(name.indexOf('初始点位') < 0) continue;
+      if(section > 0 && name.indexOf('地图' + section + '-') < 0) continue;
+      if(group && name.indexOf(group) < 0) continue;
+      var x = Number(o.x), y = Number(o.y);
+      if(!isFinite(x) || !isFinite(y)) continue;
+      var d = player ? Math.hypot(x - player.x, y - player.y) : 0;
+      out.push({ x:x, y:y, name:name, pid:pid, area:Number(o.areaID) || 0, d:d });
+    }
+    out.sort(function(a,b){ return a.d - b.d; });
+    return JSON.stringify({ group:group, section:section, points:out });
+  }catch(e){ return JSON.stringify({error:String((e && e.stack) || e)}); }
+})()
+""" % (
+        _js(mapping),
+        int(section),
+        json.dumps(str(group or ""), ensure_ascii=False),
+    )
+
+
 def _collect_matches(keyword: str, drops: Any) -> bool:
     """按背包掉落名判断是否采到目标。"""
     names = []
@@ -636,6 +897,10 @@ class InstructionRunner:
         self._mapping: Dict[str, Any] = {}
         self.running = False
         self.title = ""
+        self.record_coords = False
+        self.recorded_coords: List[Dict[str, Any]] = []
+        # 默认按“当前位置最近的活动物”采集；全地图静态点排查需显式开启
+        self.full_map_collect = False
 
     # ------------------------------------------------------------ 对外
 
@@ -683,6 +948,7 @@ class InstructionRunner:
         resolved = with_current_build(mapping or {}, build)
         self._stop.clear()
         self.title = title
+        self.recorded_coords = []
         self.running = True
         self._thread = threading.Thread(
             target=self._run, args=(title, parsed, resolved, int(start_slot)), daemon=True
@@ -735,11 +1001,15 @@ class InstructionRunner:
                 "▶ 运行指令：%s（槽位 %d，%d 步）" % (title, slot, len(steps))
             )
             self._collect_watch_error = ""
+            self._last_teleport_section = 0
+            self._activity_group = ""
             self._eval(JS_INSTALL)
             try:
                 self._eval(_js_collect_watch(mapping))
                 # 本次脚本开始前的采集事件不算，移动途中新采的才算。
-                self._eval("window.__zzCollectConsumed=Date.now();'ok'")
+                self._eval(
+                    "window.__zzCollectConsumed=Date.now();window.__zzCollectDone=[];window.__zzCoordReported=[];'ok'"
+                )
             except Exception:  # noqa: BLE001
                 pass
 
@@ -800,6 +1070,12 @@ class InstructionRunner:
             seconds = self._number(args, 0, "等待秒数")
             if seconds < 0:
                 raise RuntimeError("等待秒数必须是大于或等于 0 的数字")
+            if getattr(self, "record_coords", False):
+                pos = self._player_xy()
+                if pos is not None:
+                    self.recorded_coords.append(
+                        {"x": pos[0], "y": pos[1], "keyword": "活动"}
+                    )
             self._sleep(seconds)
             return
         if name in ("停止", "结束", "stop"):
@@ -846,6 +1122,41 @@ class InstructionRunner:
             if len(args) != 1 or not str(args[0]).strip() or len(str(args[0])) > 40:
                 raise RuntimeError("采集指令需要一个物品名称或「活动」，例如「采集(红矿石)」或「采集(活动)」")
             self._collect(args)
+            return
+        if name in ("开宝箱", "开箱", "chest"):
+            count = 1
+            if args:
+                count = int(round(self._number(args, 0, "宝箱数量")))
+            self._open_chests(count)
+            return
+        if name in ("瞬移", "闪现", "飞到", "tp"):
+            if len(args) != 2:
+                raise RuntimeError("瞬移指令需要 X、Y 坐标，例如「瞬移(-6321,-4043)」")
+            x = self._number(args, 0, "X 坐标")
+            y = self._number(args, 1, "Y 坐标")
+            self._log_line("    瞬移到坐标 (%d,%d)…" % (int(x), int(y)))
+            if self._teleport_to(x, y):
+                self._log_line("    已到达 (%d,%d)" % (int(x), int(y)))
+            else:
+                self._log_line("    瞬移没到位（目标可能不可达）")
+            return
+        if name in ("当前位置", "我在哪", "whereami", "pos"):
+            pos = self._player_xy()
+            if pos is None:
+                self._log_line("    读不到当前位置")
+            else:
+                self._log_line("    当前位置：(%.0f,%.0f)" % (pos[0], pos[1]))
+            return
+        if name in ("取坐标", "坐标", "查坐标", "where"):
+            self._report_collect_coords(args)
+            return
+        if name in ("采集坐标", "坐标采集", "采集坐标点", "collecthere"):
+            if len(args) not in (2, 3):
+                raise RuntimeError("采集坐标需要 X、Y 坐标，可选物品名，例如「采集坐标(-6321,-4043)」")
+            x = self._number(args, 0, "X 坐标")
+            y = self._number(args, 1, "Y 坐标")
+            keyword = str(args[2]).strip() if len(args) >= 3 else "活动"
+            self._collect_at(x, y, keyword)
             return
         if name in ("跳转", "jump"):
             self._jump(args)
@@ -1112,6 +1423,7 @@ class InstructionRunner:
             raise RuntimeError("传送 的章节/地图必须是数字") from exc
         if chapter < 1 or section < 1:
             raise RuntimeError("传送的章节和地图必须是大于或等于 1 的整数")
+        self._last_teleport_section = int(section)
         continent = 1
         if len(args) > 2 and str(args[2]).strip() != "":
             try:
@@ -1263,85 +1575,702 @@ class InstructionRunner:
                 self._collect_watch_error = msg
                 self._log_line("    采集监听未就绪：%s" % msg)
 
+    def _mark_collect_done(self, x: float, y: float) -> None:
+        """记住已经采过的点，后续采集步骤不再重复瞬移过去。"""
+        try:
+            self._eval(
+                "(function(){try{var a=window.__zzCollectDone||(window.__zzCollectDone=[]);"
+                "a.push([%s,%s]);if(a.length>200)a.shift();return a.length}catch(e){return -1}})()"
+                % (float(x), float(y))
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _collect_one(
+        self,
+        keyword: str,
+        x: float,
+        y: float,
+        has_node: bool,
+        eid: int,
+        px: float,
+        stand: float,
+    ) -> bool:
+        """采一个点：确认拿到 done 才返回 True；不明不白不往下走。"""
+
+        def wait(seconds: float) -> tuple:
+            since = int(time.time() * 1000)
+            return self._wait_collect(
+                keyword, since, seconds, x, y, check_alive=has_node, eid=eid
+            )
+
+        def try_exact() -> bool:
+            if not self._teleport_to(x, y):
+                return False
+            done, started = wait(2.5)
+            if done:
+                return True
+            if not started:
+                return False
+            # 已经开始采集，等它结算；结束后还没 done 就重点一次。
+            done, _started = wait(COLLECT_WAIT)
+            if done:
+                return True
+            if not self._teleport_to(x, y):
+                return False
+            done, started = wait(2.5)
+            if done:
+                return True
+            if not started:
+                return False
+            done, _started = wait(COLLECT_WAIT)
+            return done
+
+        # 1) 直接瞬移到物品上
+        if try_exact():
+            return True
+        # 2) 没开始采集：瞬移到旁边走一步，让采集 AI 进入范围
+        side = 1.0 if px >= x else -1.0
+        ax = x + side * stand
+        ay = y
+        if not self._teleport_to(ax, ay):
+            return False
+        self._sleep(0.3)
+        angle = math.degrees(math.atan2(y - ay, x - ax))
+        self._walk_angle(angle, 0.6)
+        done, started = wait(2.5)
+        if done:
+            return True
+        if not started:
+            return False
+        done, _started = wait(COLLECT_WAIT)
+        if done:
+            return True
+        # 采集开始了但没结算，回到物品上再确认一次
+        if not self._teleport_to(x, y):
+            return False
+        done, started = wait(2.5)
+        if done:
+            return True
+        if not started:
+            return False
+        done, _started = wait(COLLECT_WAIT)
+        return done
+
+    def _mark_coord_reported(self, x: float, y: float) -> None:
+        """记住取坐标已经报过的点，连续取坐标不会重复给同一个。"""
+        try:
+            self._eval(
+                "(function(){try{var a=window.__zzCoordReported||(window.__zzCoordReported=[]);"
+                "a.push([%s,%s]);if(a.length>300)a.shift();return a.length}catch(e){return -1}})()"
+                % (float(x), float(y))
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _report_collect_coords(self, args: List[str]) -> None:
+        """列出当前地图可采集物的坐标，方便写成「瞬移(x,y)」。"""
+        keyword = str(args[0]).strip() if args else "活动"
+        full = len(args) >= 2 and str(args[1]).strip().lower() in ("全部", "all", "*")
+        mapping = self._mapping or {}
+        words = [str(word) for word in COLLECT_KEYWORDS.get(keyword, (keyword,))]
+        if not words:
+            words = [keyword]
+        pos = self._player_xy()
+        if pos is not None:
+            self._log_line("    当前位置：(%.0f,%.0f)" % (pos[0], pos[1]))
+        saved = ""
+        try:
+            saved = str(self._eval("JSON.stringify(window.__zzCollectDone||[])") or "[]")
+            self._eval("window.__zzCollectDone=[];'ok'")
+        except Exception:  # noqa: BLE001
+            saved = ""
+        rows: List[tuple] = []
+        skip: List[List[float]] = []
+        # 上次取坐标已经报过的点不再重复报，连续取坐标会依次给下一个点
+        try:
+            for item in json.loads(
+                str(self._eval("JSON.stringify(window.__zzCoordReported||[])") or "[]")
+            ):
+                if isinstance(item, list) and len(item) >= 2:
+                    skip.append([float(item[0]), float(item[1])])
+        except (TypeError, ValueError):
+            pass
+        try:
+            for _ in range(12):
+                try:
+                    raw = str(
+                        self._eval(
+                            _js_collect_target(
+                                mapping,
+                                words,
+                                skip,
+                                activity=(keyword == "活动"),
+                            )
+                        )
+                        or "{}"
+                    )
+                    info = json.loads(raw) if raw.startswith("{") else {}
+                except (TypeError, ValueError):
+                    info = {}
+                if info.get("error"):
+                    self._log_line("    取坐标失败：%s" % info.get("error"))
+                    return
+                best = info.get("best")
+                if not isinstance(best, dict):
+                    break
+                x = float(best.get("x") or 0)
+                y = float(best.get("y") or 0)
+                name = str(best.get("name") or "").strip() or "活动物"
+                pid = str(best.get("pid") or "")
+                dist = float(best.get("d") or 0)
+                eid = int(best.get("eid") or 0)
+                rows.append((x, y, name, pid, dist, eid))
+                skip.append([x, y])
+        finally:
+            if saved.startswith("["):
+                try:
+                    self._eval("window.__zzCollectDone=%s;'ok'" % saved)
+                except Exception:  # noqa: BLE001
+                    pass
+        group = str(getattr(self, "_activity_group", "") or "")
+        if keyword == "活动" and not group:
+            try:
+                probe = json.loads(
+                    str(
+                        self._eval(
+                            _js_collect_target(mapping, words, [], activity=True)
+                        )
+                        or "{}"
+                    )
+                )
+                group = str(probe.get("group") or "")
+                if group:
+                    self._activity_group = group
+            except (TypeError, ValueError):
+                group = ""
+        section = int(getattr(self, "_last_teleport_section", 0) or 0)
+        static_rows: List[tuple] = []
+        if keyword == "活动" and group:
+            try:
+                raw = str(
+                    self._eval(_js_activity_static(mapping, section, group)) or "{}"
+                )
+                static_info = json.loads(raw) if raw.startswith("{") else {}
+            except (TypeError, ValueError):
+                static_info = {}
+            pts = static_info.get("points") if isinstance(static_info, dict) else None
+            if isinstance(pts, list) and pts:
+                static_rows = [
+                    (
+                        float(pt.get("x") or 0),
+                        float(pt.get("y") or 0),
+                        str(pt.get("name") or ""),
+                    )
+                    for pt in pts
+                    if isinstance(pt, dict)
+                ]
+        if not full:
+            # 默认只输出一条：附近最近的活动物坐标
+            if rows:
+                self._log_line("瞬移(%d,%d)" % (int(rows[0][0]), int(rows[0][1])))
+                self._mark_coord_reported(rows[0][0], rows[0][1])
+            elif static_rows:
+                self._log_line(
+                    "采集坐标(%d,%d)"
+                    % (int(static_rows[0][0]), int(static_rows[0][1]))
+                )
+                self._mark_coord_reported(static_rows[0][0], static_rows[0][1])
+            else:
+                self._log_line("    附近没找到「%s」采集物" % keyword)
+            return
+        if rows:
+            self._log_line("    「%s」采集物坐标（从近到远）：" % keyword)
+            for i, (x, y, name, pid, dist, eid) in enumerate(rows, 1):
+                extra = pid or ("ID %d" % eid)
+                self._log_line(
+                    "      %d. (%d,%d)  %s  %s  距离 %.0f"
+                    % (i, int(x), int(y), name, extra, dist)
+                )
+        else:
+            self._log_line("    附近没找到「%s」采集物" % keyword)
+        if static_rows:
+            self._log_line(
+                "    「%s」静态点位（地图%d，共 %d 个）："
+                % (group, section, len(static_rows))
+            )
+            self._log_line("    可直接复制：")
+            for sx, sy, _sname in static_rows:
+                self._log_line("采集坐标(%d,%d)" % (int(sx), int(sy)))
+        if rows:
+            self._log_line("瞬移(%d,%d)" % (int(rows[0][0]), int(rows[0][1])))
+
+    def _open_chests(self, count: int) -> None:
+        """开宝箱(数量)：借用运行时的自动宝箱，最多等数量完成。"""
+        try:
+            count = max(1, int(count))
+        except (TypeError, ValueError):
+            count = 1
+        snapshot_js = "JSON.stringify(window.__zzAssist?window.__zzAssist.snapshot():null)"
+        try:
+            snap = json.loads(str(self._eval(snapshot_js) or "null"))
+        except (TypeError, ValueError):
+            snap = None
+        if not isinstance(snap, dict):
+            self._log_line("    开宝箱：自动宝箱还没就绪")
+            return
+        before = int((snap.get("chest") or {}).get("count") or 0)
+        try:
+            res = json.loads(
+                str(
+                    self._eval(
+                        "JSON.stringify(window.__zzAssist.set('chest',{enabled:true,intervalMs:2000}))"
+                    )
+                    or "{}"
+                )
+            )
+        except (TypeError, ValueError):
+            res = {}
+        if not res.get("ok"):
+            self._log_line(
+                "    开宝箱失败：%s" % (res.get("message") or "未知原因")
+            )
+            return
+        self._log_line("    开宝箱：等 %d 个…" % count)
+        deadline = time.monotonic() + max(15.0, count * 10.0)
+        opened = 0
+        try:
+            while not self._stop.is_set() and time.monotonic() < deadline:
+                self._sleep(0.5)
+                try:
+                    snap = json.loads(str(self._eval(snapshot_js) or "null"))
+                except (TypeError, ValueError):
+                    snap = None
+                if not isinstance(snap, dict):
+                    continue
+                now = int((snap.get("chest") or {}).get("count") or 0)
+                opened = now - before
+                if opened >= count:
+                    break
+        finally:
+            try:
+                self._eval(
+                    "(function(){try{return JSON.stringify(window.__zzAssist.set('chest',false))}catch(e){return ''}})()"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        self._log_line("    开宝箱：%d/%d" % (opened, count))
+
+    def _collect_at(self, x: float, y: float, keyword: str) -> bool:
+        """瞬移到指定坐标，只采坐标附近最近的一个目标。"""
+        self._ensure_collect_watch()
+        mapping = self._mapping or {}
+        words = [str(word) for word in COLLECT_KEYWORDS.get(keyword, (keyword,))]
+        if not words:
+            words = [keyword]
+        self._log_line("    瞬移到坐标 (%d,%d)，采集「%s」…" % (int(x), int(y), keyword))
+        if not self._teleport_to(x, y):
+            self._log_line("    瞬移没到位（目标可能不可达）")
+            return False
+        best = None
+        info = {}
+        for _ in range(10):
+            try:
+                raw = str(
+                    self._eval(
+                        _js_collect_target(
+                            mapping, words, [], activity=(keyword == "活动")
+                        )
+                    )
+                    or "{}"
+                )
+                info = json.loads(raw) if raw.startswith("{") else {}
+            except (TypeError, ValueError):
+                info = {}
+            if isinstance(info.get("best"), dict):
+                best = info["best"]
+                break
+            self._sleep(0.4)
+        if not isinstance(best, dict):
+            self._log_line("    坐标附近没找到「%s」采集物" % keyword)
+            return False
+        try:
+            dist = float(best.get("d") or 0)
+        except (TypeError, ValueError):
+            dist = 0.0
+        if dist > 350:
+            self._log_line("    最近的采集物离坐标还有 %.0f，先不采" % dist)
+            return False
+        bx = float(best.get("x") or 0)
+        by = float(best.get("y") or 0)
+        name = str(best.get("name") or keyword)
+        has_node = bool(best.get("hasNode", True))
+        eid = int(best.get("eid") or 0)
+        player = info.get("player") or {}
+        try:
+            px = float(player.get("x") or x)
+        except (TypeError, ValueError):
+            px = float(x)
+        if self._collect_one(keyword, bx, by, has_node, eid, px, 30.0):
+            self._mark_collect_done(bx, by)
+            self._log_line("      采到了：%s" % name)
+            return True
+        self._log_line("      这个坐标没确认采到")
+        return False
+
     def _collect(self, args: List[str]) -> None:
-        """采集：和参考工具一样，只等游戏自己采，不寻路、不瞬移。"""
+        """采集（瞬移版）：瞬移到可见采集物旁边，轻走触发采集，再下一个。"""
         keyword = str(args[0]).strip() if args else "活动"
         self._ensure_collect_watch()
-        self._log_line("    等游戏自己采集「%s」…" % keyword)
+        mapping = self._mapping or {}
+        words = [str(word) for word in COLLECT_KEYWORDS.get(keyword, (keyword,))]
+        if not words:
+            words = [keyword]
+        if getattr(self, "record_coords", False):
+            pos = self._player_xy()
+            if pos is None:
+                self._log_line("    记录坐标失败：读不到人物位置")
+                return
+            self.recorded_coords.append(
+                {"x": pos[0], "y": pos[1], "keyword": keyword}
+            )
+            self._log_line(
+                "    记录坐标 (%d,%d)，不采集"
+                % (int(pos[0]), int(pos[1]))
+            )
+            return
+        self._log_line("    瞬移采集「%s」…" % keyword)
 
-        now_ms = int(time.time() * 1000)
+        skip: List[List[float]] = []
+        collected = 0
+        collect_cfg = (
+            (mapping.get("builds") or {}).get(mapping.get("current") or "", {}).get("collect")
+            or {}
+        )
         try:
-            consumed = int(self._eval("Number(window.__zzCollectConsumed)||0") or 0)
-        except Exception:  # noqa: BLE001
-            consumed = 0
-        since = max(consumed, now_ms - COLLECT_LOOKBACK_MS)
-        deadline = time.monotonic() + COLLECT_MAX_WAIT
-        last_action = now_ms
-        seen = set()
-        matched = None
-        observed = []
+            stand = float(collect_cfg.get("standOffset") or 30)
+        except (TypeError, ValueError):
+            stand = 30.0
+        stand = max(20.0, min(60.0, stand))
+        deadline = time.monotonic() + COLLECT_TELEPORT_TOTAL
 
-        while not self._stop.is_set() and time.monotonic() < deadline:
+        # 活动采集：先从地图静态点位表里找出这个活动在当前地图的全部初始点位，
+        # 逐点瞬移排查，避免只在人物附近找而漏点。
+        is_activity = keyword == "活动"
+        group = ""
+        if is_activity:
+            stored_group = str(getattr(self, "_activity_group", "") or "")
+            if stored_group:
+                group = stored_group
+            else:
+                probe: Dict[str, Any] = {}
+                try:
+                    probe = json.loads(
+                        str(
+                            self._eval(
+                                _js_collect_target(mapping, words, [], activity=True)
+                            )
+                            or "{}"
+                        )
+                    )
+                except (TypeError, ValueError):
+                    probe = {}
+                group = str(probe.get("group") or "")
+                if group:
+                    self._activity_group = group
+        section = int(getattr(self, "_last_teleport_section", 0) or 0)
+        if is_activity and group and section > 0 and getattr(self, "full_map_collect", False):
             try:
-                raw = str(self._eval("JSON.stringify((window.__zzCollectLog||[]).slice(-80))") or "[]")
-                events = json.loads(raw) if raw.startswith("[") else []
+                raw = str(
+                    self._eval(_js_activity_static(mapping, section, group)) or "{}"
+                )
+                static_info = json.loads(raw) if raw.startswith("{") else {}
             except (TypeError, ValueError):
-                events = []
-            done_matched = False
-            for event in events:
-                if not isinstance(event, dict):
-                    continue
-                stamp = int(event.get("t") or 0)
-                if stamp < since:
-                    continue
-                key = (stamp, event.get("kind"), event.get("id"), event.get("x"), event.get("y"))
-                if key in seen:
-                    continue
-                seen.add(key)
-                if event.get("hero"):
-                    last_action = max(last_action, stamp)
-                drops = event.get("drops") or []
-                for drop in drops:
-                    if not isinstance(drop, dict):
-                        continue
-                    name = str(drop.get("name") or "").strip()
-                    if not name:
-                        continue
-                    label = "%s×%d" % (name, int(drop.get("count") or 0))
-                    if label not in observed:
-                        observed.append(label)
-                if _collect_matches(keyword, drops):
-                    matched = (event, drops)
-                    if event.get("kind") == "done":
-                        done_matched = True
+                static_info = {}
+            points = static_info.get("points") if isinstance(static_info, dict) else None
+            if isinstance(points, list) and points:
+                self._log_line(
+                    "    全地图排查「%s」地图%d：%d 个点位"
+                    % (group, section, len(points))
+                )
+                done = set()
+                try:
+                    for item in json.loads(
+                        str(self._eval("JSON.stringify(window.__zzCollectDone||[])") or "[]")
+                    ):
+                        if isinstance(item, list) and len(item) >= 2:
+                            done.add((round(float(item[0])), round(float(item[1]))))
+                except (TypeError, ValueError):
+                    pass
+                for pt in points:
+                    if (
+                        self._stop.is_set()
+                        or collected >= COLLECT_TELEPORT_MAX
+                        or time.monotonic() >= deadline
+                    ):
                         break
-            if done_matched:
+                    try:
+                        sx = float(pt.get("x") or 0)
+                        sy = float(pt.get("y") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    key = (round(sx), round(sy))
+                    if key in done:
+                        continue
+                    if self._collect_at(sx, sy, keyword):
+                        collected += 1
+                        done.add(key)
+                self._log_line(
+                    "    已按规定点位采集 %d 个「%s」" % (collected, keyword)
+                )
+                return
+
+        max_collect = (
+            1 if getattr(self, "record_coords", False) else COLLECT_TELEPORT_MAX
+        )
+        while (
+            not self._stop.is_set()
+            and time.monotonic() < deadline
+            and collected < max_collect
+        ):
+            info = {}
+            scan_deadline = time.monotonic() + COLLECT_SCAN_WAIT
+            while not self._stop.is_set():
+                try:
+                    raw = str(
+                        self._eval(
+                            _js_collect_target(
+                                mapping,
+                                words,
+                                skip,
+                                activity=(keyword == "活动"),
+                            )
+                        )
+                        or "{}"
+                    )
+                    info = json.loads(raw) if raw.startswith("{") else {}
+                except (TypeError, ValueError):
+                    info = {}
+                if isinstance(info.get("best"), dict):
+                    break
+                if time.monotonic() >= scan_deadline:
+                    break
+                self._sleep(0.4)
+            if info.get("error"):
+                self._log_line("    采集查询失败：%s" % info.get("error"))
                 break
-            # 参考工具：英雄动作停止 5 秒后继续下一步，确保采集/结算完成。
-            if int(time.time() * 1000) - last_action >= COLLECT_IDLE_MS:
+            best = info.get("best")
+            if not isinstance(best, dict):
+                if int(info.get("bossSkip") or 0) > 0:
+                    self._log_line("    附近有 BOSS，先跳过采集")
+                else:
+                    self._log_line("    这里没找到「%s」采集物，继续下一步" % keyword)
                 break
-            self._sleep(0.3)
+            x = float(best.get("x") or 0)
+            y = float(best.get("y") or 0)
+            name = str(best.get("name") or keyword)
+            has_node = bool(best.get("hasNode", True))
+            player = info.get("player") or {}
+            try:
+                px = float(player.get("x") or x)
+            except (TypeError, ValueError):
+                px = x
+            self._log_line("    → 瞬移到 %s（%d,%d）" % (name, int(x), int(y)))
+            eid = int(best.get("eid") or 0)
+            if self._collect_one(keyword, x, y, has_node, eid, px, stand):
+                collected += 1
+                skip.append([x, y])
+                self._mark_collect_done(x, y)
+                self._log_line("      采到了：%s" % name)
+                continue
+            self._log_line("      这个点没确认采到，换下一个")
+            skip.append([x, y])
 
         try:
             self._eval("window.__zzCollectConsumed=Date.now();'ok'")
         except Exception:  # noqa: BLE001
             pass
-
-        if matched:
-            _event, drops = matched
-            names = []
-            for drop in drops[:4]:
-                if not isinstance(drop, dict):
-                    continue
-                name = str(drop.get("name") or "").strip()
-                count = int(drop.get("count") or 0)
-                if name:
-                    names.append("%s×%d" % (name, count) if count > 0 else name)
-            self._log_line("    采到了：%s" % ("、".join(names) or keyword))
+        if collected:
+            self._log_line("    已瞬移采集 %d 个「%s」" % (collected, keyword))
         else:
-            self._log_line("    没有等到「%s」采集（附近没有就继续）" % keyword)
-            if observed:
-                self._log_line("    最近看到掉落：%s" % "、".join(observed[:8]))
+            self._log_line("    没有可瞬移采集的「%s」（附近没有就继续）" % keyword)
+
+    def _player_xy(self) -> Optional[tuple]:
+        mapping = self._mapping or {}
+        build = (mapping.get("builds") or {}).get(mapping.get("current") or "", {})
+        mc = build.get("map") or {}
+        holder = str(mc.get("holder") or "LNRV")
+        scene = str(mc.get("scene") or "WCPY")
+        expr = (
+            "(function(){try{var w=window[%s];var v=w&&w[%s];"
+            "if(!v||!v.ZSQK||typeof v.ZSQK.QFJJ!=='function')return '';"
+            "var p=v.ZSQK.QFJJ();"
+            "if(!p||!isFinite(p.x)||!isFinite(p.y))return '';"
+            "return JSON.stringify({x:Number(p.x),y:Number(p.y)});}catch(e){return ''}})()"
+            % (json.dumps(holder), json.dumps(scene))
+        )
+        try:
+            raw = str(self._eval(expr) or "")
+            info = json.loads(raw) if raw.startswith("{") else {}
+        except (TypeError, ValueError):
+            return None
+        if "x" not in info or "y" not in info:
+            return None
+        return float(info["x"]), float(info["y"])
+
+    def _teleport_now(self, x: float, y: float) -> Optional[bool]:
+        """发一次原生瞬移请求；运行时不支持这个入口时返回 None。"""
+        try:
+            raw = str(
+                self._eval(
+                    "(function(){try{return JSON.stringify(window.__zzAssist.set('teleportNow',"
+                    "{x:%s,y:%s}));}catch(e){return JSON.stringify({ok:false,message:String(e)})}})()"
+                    % (float(x), float(y))
+                )
+                or "{}"
+            )
+            info = json.loads(raw) if raw.startswith("{") else {}
+        except (TypeError, ValueError):
+            return None
+        if info.get("ok"):
+            return True
+        msg = str(info.get("message") or "")
+        if "不认识" in msg or "unknown" in msg.lower():
+            return None
+        return False
+
+    def _teleport_to(self, x: float, y: float) -> bool:
+        """瞬移到目标；距离太远时自动分段跳，直到真正到达附近。"""
+        tx, ty = float(x), float(y)
+        arrive = 280.0
+        supported = True
+        stalled = 0
+        last = None
+        hop_deadline = time.monotonic() + 12.0
+        # 1) 原生瞬移 + 自己轮询位置：单次跳不到就继续跳同一目标，逐步靠近。
+        for _hop in range(80):
+            if self._stop.is_set():
+                raise _Stopped()
+            if time.monotonic() >= hop_deadline:
+                break
+            before = self._player_xy()
+            sent = self._teleport_now(tx, ty)
+            if sent is None:
+                supported = False
+                break
+            if not sent:
+                break
+            pos = None
+            for _ in range(20):  # 最多约 1.6 秒等位置变化
+                self._sleep(0.08)
+                pos = self._player_xy()
+                if pos is not None:
+                    if before is None:
+                        break
+                    if abs(pos[0] - before[0]) > 8 or abs(pos[1] - before[1]) > 8:
+                        break
+            if pos is None:
+                stalled += 1
+                if stalled >= 3:
+                    break
+                continue
+            if math.hypot(pos[0] - tx, pos[1] - ty) <= arrive:
+                return True
+            if last is not None:
+                moved = math.hypot(pos[0] - last[0], pos[1] - last[1])
+                stalled = stalled + 1 if moved < 12 else 0
+            last = pos
+            if stalled >= 4:
+                break
+        # 2) 兼容旧运行时/兜底：还是走 blinkTo，并检查最终位置。
+        if supported:
+            try:
+                raw = str(
+                    self._eval(
+                        "(function(){try{return JSON.stringify(window.__zzAssist.set('blinkTo',"
+                        "{x:%s,y:%s,mode:'instant'}));}catch(e){return JSON.stringify({ok:false,message:String(e)})}})()"
+                        % (tx, ty)
+                    )
+                    or "{}"
+                )
+                info = json.loads(raw) if raw.startswith("{") else {}
+            except (TypeError, ValueError):
+                return False
+            if not info.get("ok"):
+                return False
+            for _ in range(80):
+                if self._stop.is_set():
+                    raise _Stopped()
+                try:
+                    busy = self._eval(
+                        "(function(){try{var s=window.__zzAssist&&window.__zzAssist.snapshot();"
+                        "return s&&s.blink&&s.blink.busy?1:0}catch(e){return 0}})()"
+                    )
+                except Exception:  # noqa: BLE001
+                    busy = 0
+                if not busy:
+                    break
+                self._sleep(0.08)
+        pos = self._player_xy()
+        if pos is None:
+            return supported
+        return math.hypot(pos[0] - tx, pos[1] - ty) <= arrive + 120
+
+    def _walk_angle(self, degrees: float, seconds: float) -> None:
+        mapping = self._mapping or {}
+        build = (mapping.get("builds") or {}).get(mapping.get("current") or "", {})
+        holder = ((build.get("map") or {}).get("holder") or "LNRV")
+        try:
+            self._eval(
+                "(function(){try{return String(window[%s].XJSY(%s))}catch(e){return 'ERR'}})()"
+                % (json.dumps(holder), float(degrees))
+            )
+            self._sleep(seconds)
+        finally:
+            try:
+                self._eval(
+                    "(function(){try{window[%s].XJSY(0);return 'ok'}catch(e){return 'ERR'}})()"
+                    % json.dumps(holder)
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _wait_collect(
+        self,
+        keyword: str,
+        since: int,
+        seconds: float,
+        x: float,
+        y: float,
+        check_alive: bool = True,
+        eid: int = 0,
+    ) -> tuple:
+        """等待采集结算。返回 (是否完成, 是否已经看到开始采集)。"""
+        started = False
+        end = time.monotonic() + max(0.2, float(seconds))
+        while not self._stop.is_set() and time.monotonic() < end:
+            try:
+                raw = str(self._eval("JSON.stringify((window.__zzCollectLog||[]).slice(-80))") or "[]")
+                events = json.loads(raw) if raw.startswith("[") else []
+            except (TypeError, ValueError):
+                events = []
+            for event in events:
+                if not isinstance(event, dict):
+                    continue
+                if int(event.get("t") or 0) < since:
+                    continue
+                if not event.get("hero"):
+                    continue
+                same_unit = bool(eid) and int(event.get("id") or 0) == int(eid)
+                if not same_unit and not _collect_matches(keyword, event.get("drops") or []):
+                    continue
+                started = True
+                # 必须等到结算完成（done）；start 只是开始采集，提前走会中断采集。
+                if event.get("kind") == "done":
+                    return True, True
+            # 注意：节点消失/切图不能当成采集完成，必须等到 done 事件。
+            self._sleep(0.2)
+        return False, started
 
 class _Stopped(Exception):
     """内部用：用户点了停止。"""

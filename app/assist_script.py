@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 210
+RUNTIME_VERSION = 226
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 210
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 210;
+  const VERSION = 226;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -50,16 +50,31 @@ RUNTIME_JS = r"""
   if (previous) {
     try { if (previous.__timer) clearInterval(previous.__timer); } catch (_) { /* ignore */ }
     try { if (previous.__redTimer) clearInterval(previous.__redTimer); } catch (_) { /* ignore */ }
+    try { if (previous.__reviveTimer) clearInterval(previous.__reviveTimer); } catch (_) { /* ignore */ }
     try { if (typeof previous.stopAll === 'function') previous.stopAll(); } catch (_) { /* ignore */ }
     try { delete window.__zzAssist; } catch (_) { window.__zzAssist = undefined; }
   }
   const TICK_MS = 250;        // 主循环间隔（地图/复活等）
-  const RED_TICK_MS = 60;     // 红包专用高频轮询：尽量贴着 30~60ms 一帧
+  const RED_TICK_MS = 60;     // 兼容旧配置：真实轮询间隔由 state.red.tickMs 决定
   const RETRY_MS = 3000;      // 解析失败的重试间隔
-  const CLAIM_GAP_MS = 50;    // 两次领取之间的最小间隔，避免瞬间刷请求
+  // 事件只负责「把包放进队列」，真正发请求仍然要遵守服务器频率：
+  // 参考工具不等待回包，但服务器会返回 303005（操作太快），所以保留小间隔。
+  const CLAIM_GAP_MS = 30;
+  const CLAIM_MAX_INFLIGHT = 2;
+  const CLAIM_QUEUE_MAX = 64;
+  const CLAIM_SLOW_MS = 5000;      // 遇到 303005 后降速多久
+  const CLAIM_SLOW_GAP_MS = 80;    // 降速期间两次领取的间隔
+  const CLAIM_TIMEOUT_MS = 2000;   // 领取一直没回音就按失败处理，别把 pending 卡死
+  const REVIVE_TICK_MS = 100;      // 复活专用检测间隔：不跟 250ms 主循环走，倒地更快发现
+  // 游戏事件枚举里的稳定常量名（大写常量不会被混淆）。
+  const RED_EVENT_ADD = 'ACTIVITY_RED_PACKET_ADD_PACKET';
+  const RED_EVENT_OPEN = 'ACTIVITY_RED_PACKET_OPEN_LIST';
+  const RED_RETRY_MAX = 8;         // 同一个包最多试 8 次（首次 + 7 次重试，约 14 秒）
+  const RED_RETRY_BASE_MS = 400;   // 失败退避：400ms 起，指数增长
+  const RED_RETRY_CAP_MS = 3000;   // 单次退避上限
   const RED_SCAN_MSG = 100;   // 每个频道扫满（游戏每个频道只留 100 条）：
                               // 实测聊天共 3 个频道 —— 世界 world_*、跨服 cross_*、公会 guild_*
-  const RED_SEEN_MAX = 600;   // 已处理红包 id 的缓存上限，超出就清空重建
+  const RED_SEEN_MAX = 600;   // 已处理红包 id 的缓存上限，超出就丢掉已经滚出窗口的旧记录
   const RED_STORE_KEY = 'zz_red_daily';  // 今日红包数/绿钻存在页面里，刷新页面不清零
 
   const MAPPING = window.__zzAssistMapping || { builds: {} };
@@ -125,27 +140,55 @@ RUNTIME_JS = r"""
     nextProbeAt: 0,
     mob: { enabled: false, seconds: 1, reason: '尚未开启' },
     boss: { enabled: false, seconds: 3, reason: '尚未开启' },
+    // BOSS 掉落宝箱：每 8 秒检查当前地图，自动开箱（会消耗宝箱次数）
+    chest: {
+      enabled: false, intervalMs: 8000, nextAt: 0, busy: false,
+      count: 0, lastAt: 0, reason: '尚未开启',
+    },
+    // 解锁迷雾：把地图上的 mistLayer / mistShadowLayer 临时隐藏，换图后自动重新隐藏
+    fog: { enabled: false, reason: '尚未开启', hidden: [] },
+    // 实验：远程攻击。临时放大英雄攻击/视野半径，默认关闭，不持久化。
+    longRange: { enabled: false, reason: '尚未开启', saved: [] },
     red: {
       enabled: false, reason: '尚未开启', today: 0, date: '', claimed: 0, failed: 0,
       pending: 0, seen: Object.create(null), lastAt: 0, available: false,
-      tickMs: 20, gapMs: 0,
+      tickMs: 20, gapMs: 0, nextClaimAt: 0,
+      // 事件订阅：event=true 表示已经挂到游戏事件总线，轮询只做兜底
+      event: false, eventAt: 0, eventCount: 0, eventMiss: 0,
+      newCount: 0, openCount: 0, eventPackets: 0, eventClaimable: 0,
+      eventQueued: 0, eventClaimed: 0,
+      // 领取队列：事件只入队，pump 按服务器频率逐个发
+      queue: [], pumpTimer: 0, slowUntil: 0, slowGap: 0,
+      busApi: null, subToken: '', handlers: null, owner: null,
+      cacheKey: '', limitFields: null, limitReason: '',
+      // 聊天签名缓存：频道列表没变化时不再重复扫 300 条
+      chatSig: null, sourcesCache: null, sourcesReady: false,
       // 失败重试：id -> { tries, at }；seen[id] = -2 表示等重试
       retry: Object.create(null),
+      // 正在等的领取：id -> finish(ok)。send 包装收到真实响应码后用它结算
+      claims: Object.create(null),
       lastCode: 0, lastFailId: '', failReason: '', hookId: '',
       // day：今天（用于跨天清零）；green：今日领到的绿钻；greenSeen：上一次读到的绿钻余额
       day: '', green: 0, greenSeen: null, greenUntil: 0,
-      // exactGreen：从领取返回的 JWTZ 里按自己的 PHKL 精确累加；exactCount>0 时优先显示
+      // exactGreen：从领取记录里按自己的那一行精确累加；有精确数据时只显示它
       exactGreen: 0, exactCount: 0, credit: Object.create(null),
+      // 正在领取的红包详情：回包没带金额时，靠它稍后从缓存里补一次
+      infos: Object.create(null),
       lastAmount: 0, amountError: '',
     },
     gold: { today: 0, date: '' },
     // 公会情报：查询我方/敌方据点驻守成员与三队总战力。
+    guildIntel: { running: false, rows: [], error: '', done: 0, total: 0, camp: 0 },
+    guildTeams: { job: null },
     // 公会迷宫首领：保存最近一次查询到的首领快照。
     // 快速复活：全灭面板出现后自动复活（道具 / 广告 / 回营地），延迟可配
     revive: {
       enabled: false,
       mode: 'item',        // item=道具复活 / ad=广告复活 / camp=放弃回营地复活
       delayMs: 500,
+      scanMs: 100,         // 倒地检测间隔（30-1000ms）
+      memkMs: 800,         // 调 MEMK 后等它原地复活的时长（0-5000ms）
+      cooldownMs: 500,     // 每次复活完成后的冷却（0-5000ms）
       count: 0,
       reason: '尚未开启',
       phase: '',
@@ -159,32 +202,6 @@ RUNTIME_JS = r"""
     },
     // 闪现寻怪：传送到最近的怪（或指定名字/编号的怪）
     blink: { busy: false, last: '', reason: '尚未使用' },
-    // 回营地复活 + 飞回原位（参考脚本 gohome → goto → fly）
-    campFly: {
-      running: false,
-      phase: '',
-      savedMapId: 0,
-      savedX: 0,
-      savedY: 0,
-      phaseAt: 0,
-      startedAt: 0,
-      reason: '',
-      count: 0,
-      lastResult: '',
-    },
-    // 单英雄复活时间：把每个我方英雄的「复活秒数」改成指定值（死一个 1 秒就原地站起来）
-    heroRevive: {
-      enabled: false,
-      seconds: 1,
-      ad: false,
-      campfly: false,
-      timer: false,
-      heroes: 0,
-      count: 0,
-      busy: false,
-      nextTryAt: 0,
-      reason: '尚未开启',
-    },
     // 战斗参数（参考工具同款）：默认全关，开了就要自己承担风险
     combat: {
       damage: { enabled: false, value: 1, reason: '尚未开启' },
@@ -214,6 +231,8 @@ RUNTIME_JS = r"""
       goldLabel: null, goldLast: null, goldNextFindAt: 0,
     },
     timer: 0,
+    redTimer: 0,
+    reviveTimer: 0,
   };
 
   /* ------------------------------------------------------------------ *
@@ -275,8 +294,8 @@ RUNTIME_JS = r"""
     throw Error('找不到游戏服务注册表（游戏结构可能大改了）');
   }
 
-  /** 取某个类的单例：单例访问器是继承来的静态 getter，名字每版不同，按结构找。 */
-  function singletonOf(cls) {
+  /** 取某个类的单例：优先用映射里记录的单例访问器，找不到再按 getter 结构找。 */
+  function singletonOf(cls, preferred) {
     let cursor = cls;
     let guard = 0;
     while (cursor && guard < 8) {
@@ -285,6 +304,7 @@ RUNTIME_JS = r"""
       try { names = Object.getOwnPropertyNames(cursor); } catch (_) { names = []; }
       for (const name of names) {
         if (name === 'prototype' || name === 'length' || name === 'name') continue;
+        if (preferred && name !== preferred) continue;
         let desc = null;
         try { desc = Object.getOwnPropertyDescriptor(cursor, name); } catch (_) { continue; }
         if (!desc || typeof desc.get !== 'function') continue;
@@ -294,6 +314,8 @@ RUNTIME_JS = r"""
       }
       try { cursor = Object.getPrototypeOf(cursor); } catch (_) { cursor = null; }
     }
+    // 映射里给的名字没找到时，再退回按结构找，兼容新版换了访问器名的版本。
+    if (preferred) return singletonOf(cls, '');
     return null;
   }
 
@@ -307,6 +329,78 @@ RUNTIME_JS = r"""
       if (typeof value === 'function' && value.prototype) return value;
     }
     return null;
+  }
+
+  /** 取任意导出（事件枚举可能是对象/数组/类，不一定函数）。 */
+  function serviceExport(name) {
+    const system = window.System;
+    for (const pair of system.entries()) {
+      const exports = pair && pair[1];
+      if (!exports) continue;
+      let value;
+      try { value = exports[name]; } catch (_) { continue; }
+      if (value !== undefined && value !== null) return value;
+    }
+    return null;
+  }
+
+  /** 枚举对象/类上的方法（含继承链，只取函数）。 */
+  function methodsOf(owner) {
+    const out = new Map();
+    let cursor = owner;
+    let guard = 0;
+    while (cursor && cursor !== Object.prototype && guard < 8) {
+      guard += 1;
+      let names = [];
+      try { names = Object.getOwnPropertyNames(cursor); } catch (_) { names = []; }
+      for (const name of names) {
+        if (name === 'constructor' || out.has(name)) continue;
+        let desc = null;
+        try { desc = Object.getOwnPropertyDescriptor(cursor, name); } catch (_) { continue; }
+        if (desc && typeof desc.value === 'function') {
+          out.set(name, desc.value);
+        } else if (desc && typeof desc.get === 'function') {
+          try {
+            const value = owner[name];
+            if (typeof value === 'function') out.set(name, value);
+          } catch (_) { /* ignore */ }
+        }
+      }
+      try { cursor = Object.getPrototypeOf(cursor); } catch (_) { cursor = null; }
+    }
+    return out;
+  }
+
+  /** 从事件总线自己的「编号 -> 事件名」映射里找事件编号（不写死版本字段名）。 */
+  function busEventId(bus, wanted) {
+    if (!bus || !wanted) return 0;
+    const name = String(wanted).toUpperCase();
+    const maps = [];
+    const addMap = (key) => {
+      let map = null;
+      try { map = bus[key]; } catch (_) { return; }
+      if (!map || typeof map.forEach !== 'function') return;
+      if (!(map instanceof Map) && typeof map.get !== 'function' && typeof map.has !== 'function') return;
+      maps.push(map);
+    };
+    try {
+      for (const key of Object.getOwnPropertyNames(bus)) addMap(key);
+    } catch (_) { /* ignore */ }
+    // 兼容少数把事件表挂在通用字段上的版本。
+    addMap('eventTypes');
+    addMap('events');
+    for (const map of maps) {
+      let found = 0;
+      try {
+        map.forEach((value, id) => {
+          if (found) return;
+          const label = String(value || '').toUpperCase();
+          if (label === name || label.indexOf(name) >= 0) found = Number(id);
+        });
+      } catch (_) { /* ignore */ }
+      if (found) return found;
+    }
+    return 0;
   }
 
   const hasMethod = (owner, key) => {
@@ -345,7 +439,7 @@ RUNTIME_JS = r"""
     const hubCfg = map.hub || {};
     if (hubCfg.service) {
       const cls = serviceClass(hubCfg.service);
-      if (cls) hub = singletonOf(cls);
+      if (cls) hub = singletonOf(cls, hubCfg.singleton || '');
     }
 
     state.ctx = { map, reg, redPacket, chat, hub, redCfg, chatCfg };
@@ -358,7 +452,7 @@ RUNTIME_JS = r"""
    * ------------------------------------------------------------------ */
 
   /** 游戏自己维护的「可领红包」快照 + 聊天消息里挂着的红包详情。 */
-  function packetSources() {
+  function packetSources(force) {
     const ctx = state.ctx;
     const out = [];
     const redCfg = ctx.redCfg;
@@ -372,17 +466,40 @@ RUNTIME_JS = r"""
 
     if (ctx.chat) {
       const groups = ctx.chat[ctx.chatCfg.messages];
+      const signatures = state.red.chatSig || (state.red.chatSig = []);
+      const packetsCache = state.red.chatPackets || (state.red.chatPackets = []);
       try {
+        let index = 0;
         groups.forEach(list => {
-          if (!Array.isArray(list)) return;
+          const slot = index;
+          index += 1;
+          if (!Array.isArray(list)) {
+            signatures[slot] = null;
+            packetsCache[slot] = [];
+            return;
+          }
+          const last = list.length ? list[list.length - 1] : null;
+          const previous = signatures[slot];
+          if (!force && previous && previous.list === list
+            && previous.len === list.length && previous.last === last) {
+            const cached = packetsCache[slot];
+            if (cached && cached.length) {
+              for (const packet of cached) out.push(packet);
+            }
+            return;
+          }
+          signatures[slot] = { list, len: list.length, last };
+          const packets = [];
           // 扫满整段（最多 100 条）：红包可能在 24 条以外，漏了就被别人抢走
           const start = Math.max(0, list.length - RED_SCAN_MSG);
           for (let i = list.length - 1; i >= start; i -= 1) {
             const message = list[i];
             const detail = message && message[ctx.chatCfg.detail];
             const info = detail && detail[ctx.chatCfg.info];
-            if (info && typeof info === 'object') out.push(info);
+            if (info && typeof info === 'object') packets.push(info);
           }
+          packetsCache[slot] = packets;
+          for (const packet of packets) out.push(packet);
         });
       } catch (_) { /* 消息结构变了就直接用快照 */ }
     }
@@ -458,11 +575,15 @@ RUNTIME_JS = r"""
     if (state.red.day !== today()) loadRedDay();
   }
 
-  /** 显示用：优先用绿钻余额增量（覆盖所有红包）；精确金额只作兜底/补漏。 */
+  /**
+   * 显示用：精确金额优先。绿钻余额增量只能算兜底 —— 余额里还会混进打怪、任务、
+   * 邮件等其它绿钻收入，用它当主口径会把 4 个红包显示成 227 绿钻。
+   * 精确数据一个都没有时，才退回余额增量。
+   */
   function redGreenValue() {
-    const balanceGreen = Math.max(0, Number(state.red.green) || 0);
     const exactGreen = Math.max(0, Number(state.red.exactGreen) || 0);
-    return Math.max(balanceGreen, exactGreen);
+    if (state.red.exactCount > 0) return exactGreen;
+    return Math.max(0, Number(state.red.green) || 0);
   }
 
   /** 当前登录角色 ID，用来从红包领取记录里找自己。 */
@@ -504,34 +625,153 @@ RUNTIME_JS = r"""
     return value;
   }
 
-  /** 从领取返回的 CZGN.JWTZ 里找自己的 PHKL，累加精确金额。 */
+  /**
+   * 找红包详情里「自己的领取记录」。
+   *
+   * 优先用游戏自带的查找方法（映射里的 selfRow，例如 00879 的 NIRS），它在游戏内部
+   * 就是拿当前角色 ID 跟记录行的玩家 ID 比，最可靠。找不到这个方法时才退回映射里的
+   * 自己标记/角色 ID —— 注意 PISQ/ACHI 这类字段很多版本其实是「手气最佳」，
+   * 不是自己，所以只做最后的兜底。
+   */
+  function selfClaimRow(info) {
+    if (!info) return null;
+    const svc = state.ctx && state.ctx.redPacket;
+    const cfg = (state.ctx && state.ctx.redCfg) || {};
+    const method = cfg.selfRow;
+    if (svc && method && typeof svc[method] === 'function') {
+      try {
+        const row = svc[method](info);
+        if (row) return row;
+      } catch (_) { /* 结构变了就退回下面的通用判断 */ }
+    }
+    const fields = cfg.fields || {};
+    const rows = info[fields.claimList || 'JWTZ'];
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const selfId = redSelfRoleId();
+    const selfKey = fields.claimSelf || 'ACHI';
+    const playerKey = fields.claimPlayer || 'GZZR';
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (!row) continue;
+      if (row[selfKey]) return row;
+      if (selfId && String(row[playerKey] || '') === selfId) return row;
+    }
+    return null;
+  }
+
+  /** 重新扫一遍红包列表，按编号找详情模型（缓存里的旧对象没更新时用）。 */
+  function freshClaimInfo(id) {
+    try {
+      if (!state.ctx || !state.ready) return null;
+      const fields = (state.ctx.redCfg && state.ctx.redCfg.fields) || {};
+      const listKey = fields.claimList || 'JWTZ';
+      const list = packetSources(true);
+      for (let i = 0; i < list.length; i += 1) {
+        const packet = list[i];
+        if (String(packetId(packet)) === String(id) && Array.isArray(packet[listKey])) {
+          return packet;
+        }
+      }
+    } catch (_) { /* ignore */ }
+    return null;
+  }
+
+  /** 按红包编号找详情模型：领取回包 → 刚领取时留的缓存 → 重新扫一遍红包列表。 */
+  function claimInfoFor(id, resp) {
+    try {
+      const fields = (state.ctx && state.ctx.redCfg && state.ctx.redCfg.fields) || {};
+      const infoKey = fields.claimInfo || 'CZGN';
+      const listKey = fields.claimList || 'JWTZ';
+      const fromResp = resp && resp[infoKey];
+      if (fromResp && Array.isArray(fromResp[listKey])) return fromResp;
+      const cached = state.red.infos && state.red.infos[id];
+      if (cached && Array.isArray(cached[listKey])) return cached;
+    } catch (_) { /* ignore */ }
+    return freshClaimInfo(id);
+  }
+
+  /** 找到这个红包里自己那一行；对象没刷新时再强制扫一次。 */
+  function claimedRowFor(id, resp) {
+    const info = claimInfoFor(id, resp);
+    let row = info && selfClaimRow(info);
+    if (!row) {
+      const fresh = freshClaimInfo(id);
+      if (fresh) row = selfClaimRow(fresh);
+    }
+    return row;
+  }
+
+  /** 从领取详情里找自己那一行的金额，精确累加；解析不到返回 0（之后从缓存补）。 */
   function creditFromClaimResponse(request, resp) {
     try {
       const fields = (state.ctx && state.ctx.redCfg && state.ctx.redCfg.fields) || {};
-      const info = resp && resp[fields.claimInfo || 'CZGN'];
-      const rows = info && info[fields.claimList || 'JWTZ'];
-      if (!Array.isArray(rows) || !rows.length) return 0;
-      const selfId = redSelfRoleId();
-      const amountKey = fields.claimAmount || 'PHKL';
-      const selfKey = fields.claimSelf || 'ACHI';
-      const playerKey = fields.claimPlayer || 'GZZR';
-      let amount = null;
-      for (let i = 0; i < rows.length; i += 1) {
-        const row = rows[i];
-        if (!row) continue;
-        const mine = !!row[selfKey]
-          || (selfId && String(row[playerKey] || '') === selfId);
-        if (!mine) continue;
-        const value = Number(row[amountKey]);
-        if (Number.isFinite(value)) amount = value;
-        break;
-      }
-      if (amount === null) return 0;
-      return creditRedAmount(String(request.FDUU), amount);
+      const id = String(request[fields.id || 'FDUU']);
+      const row = claimedRowFor(id, resp);
+      if (!row) return 0;
+      const value = Number(row[fields.claimAmount || 'PHKL']);
+      if (!Number.isFinite(value)) return 0;
+      return creditRedAmount(id, value);
     } catch (cause) {
       state.red.amountError = '解析红包金额失败：' + msgOf(cause);
       return 0;
     }
+  }
+
+  /** 回包没带金额时，稍后从游戏缓存里再找一次；同一个包由 creditRedAmount 去重。 */
+  function creditFromCache(id) {
+    if (!id || (state.red.credit && state.red.credit[id])) return 0;
+    try {
+      const fields = (state.ctx && state.ctx.redCfg && state.ctx.redCfg.fields) || {};
+      const row = claimedRowFor(id, null);
+      if (!row) return 0;
+      const value = Number(row[fields.claimAmount || 'PHKL']);
+      if (!Number.isFinite(value)) return 0;
+      return creditRedAmount(id, value);
+    } catch (_) { return 0; }
+  }
+
+  /**
+   * 旧版本按「余额增量」记绿钻，数字可能虚高；新版本第一次拿到精确金额时，
+   * 用游戏缓存里今天的领取记录把已经领过的包重算一遍，界面立刻回到真实值。
+   * （缓存里按红包时间倒序取最近 today 个，红包基本都是出现就领，误差很小。）
+   */
+  function reconcileRedDay() {
+    try {
+      if (!state.ready || state.red.today <= 0) return 0;
+      rollRedDay();
+      if (state.red.exactCount > 0) return 0;
+      const fields = (state.ctx && state.ctx.redCfg && state.ctx.redCfg.fields) || {};
+      const timeKey = fields.time || 'GJQI';
+      const amountKey = fields.claimAmount || 'PHKL';
+      const seen = Object.create(null);
+      const rows = [];
+      const list = packetSources(true);
+      for (let i = 0; i < list.length; i += 1) {
+        const info = list[i];
+        const id = packetId(info);
+        if (!id || seen[id]) continue;
+        const row = selfClaimRow(info);
+        if (!row) continue;
+        const value = Number(row[amountKey]);
+        if (!Number.isFinite(value)) continue;
+        seen[id] = 1;
+        rows.push({ time: Number(info[timeKey]) || 0, amount: value });
+      }
+      if (!rows.length) return 0;
+      rows.sort((a, b) => b.time - a.time);
+      const take = rows.slice(0, Math.max(1, state.red.today));
+      let sum = 0;
+      for (let i = 0; i < take.length; i += 1) sum += take[i].amount;
+      state.red.exactGreen = sum;
+      state.red.exactCount = take.length;
+      // 余额口径已经不可信，清掉，避免以后精确数据缺失时又冒出虚高值。
+      state.red.green = 0;
+      saveRedDay();
+      if (state.red.enabled) {
+        state.red.reason = '今日已领 ' + state.red.today + ' 个红包 · ' + redGreenValue() + ' 绿钻';
+      }
+      return take.length;
+    } catch (_) { return 0; }
   }
 
   /** 用绿钻余额的增量算「领取到多少绿钻」：只在没有精确数据时兜底。 */
@@ -559,20 +799,52 @@ RUNTIME_JS = r"""
     return value === undefined || value === null ? '' : String(value);
   }
 
-  /** 领取失败：短时间内重试；确认抢完/已领才永久跳过。 */
+  /** 领取失败：按指数退避重试；只有试满 RED_RETRY_MAX 次才永久跳过。 */
   function retryRed(id) {
     const retry = state.red.retry || (state.red.retry = Object.create(null));
+    if (state.red.skipRetry && state.red.skipRetry[id]) {
+      // 303005 是服务器限速，重试只会让限速更严重；这个包直接放掉，等后续新包。
+      delete state.red.skipRetry[id];
+      state.red.failed += 1;
+      state.red.seen[id] = -1;
+      delete retry[id];
+      return;
+    }
     const item = retry[id] || { tries: 0 };
     item.tries += 1;
     state.red.failed += 1;
-    if (item.tries >= 3) {
+    if (item.tries >= RED_RETRY_MAX) {
       state.red.seen[id] = -1;
       delete retry[id];
       return;
     }
     state.red.seen[id] = -2;
-    item.at = now() + 120 * item.tries;
+    const delay = Math.min(
+      RED_RETRY_CAP_MS,
+      Math.round(RED_RETRY_BASE_MS * Math.pow(1.8, item.tries - 1))
+    );
+    item.at = now() + delay;
     retry[id] = item;
+  }
+
+  /** 领取方法的返回值代表成功/失败；null = 判断不了，等 send 包装里的响应码。 */
+  function claimVerdict(value) {
+    if (value === true) return true;
+    if (value === false || value === null || value === undefined) return null;
+    // 0 既可能是成功码也可能是失败码，判断不了就交给 send 包装的真实响应码
+    if (typeof value === 'number') return value === 1 ? true : (value === 0 ? null : false);
+    if (typeof value === 'string') {
+      if (!/^\d+$/.test(value)) return null;
+      return Number(value) === 1 ? true : (Number(value) === 0 ? null : false);
+    }
+    if (typeof value === 'object') {
+      const respCfg = (state.ctx && state.ctx.redCfg && state.ctx.redCfg.response) || {};
+      const wrap = respCfg.wrapper ? value[respCfg.wrapper] : null;
+      let code = wrap && respCfg.code ? Number(wrap[respCfg.code]) : NaN;
+      if (!Number.isFinite(code) && value.code !== undefined) code = Number(value.code);
+      if (Number.isFinite(code)) return code === 0;
+    }
+    return null;
   }
 
   function claim(info) {
@@ -580,52 +852,173 @@ RUNTIME_JS = r"""
     const fields = ctx.redCfg.fields || {};
     const id = packetId(info);
     if (!id) return;
+    if (state.red.claims[id]) return;   // 同一个包已经有一个请求在飞
+    state.red.infos[id] = info;         // 回包没金额时靠它之后补
     state.red.pending += 1;
+    let settled = false;
     const success = () => {
       delete state.red.retry[id];
       state.red.seen[id] = 1;
+      state.red.lastCode = 0;
+      state.red.failReason = '';
       rollRedDay();
       state.red.claimed += 1;
       state.red.today += 1;
       state.red.date = today();
       saveRedDay();
+      // 精确金额：回包解析到就直接记；没解析到就在缓存更新后再找几次。
+      // creditRedAmount 按红包编号去重，多找几次不会重复累加。
+      setTimeout(() => { try { creditFromCache(id); } catch (_) { /* ignore */ } }, 0);
+      setTimeout(() => { try { creditFromCache(id); } catch (_) { /* ignore */ } }, 350);
+      setTimeout(() => { try { creditFromCache(id); } catch (_) { /* ignore */ } }, 1200);
+      setTimeout(() => {
+        try { if (state.red.infos) delete state.red.infos[id]; } catch (_) { /* ignore */ }
+      }, 5000);
       // 余额更新可能比 Promise 晚一点，接下来几轮都对一次余额
       state.red.greenUntil = now() + 2500;
       setTimeout(() => { try { syncRedGreen(); } catch (_) { /* ignore */ } }, 0);
+      // 领取后游戏会刷新红包缓存；低频补扫一次，防止 open-list 事件缺失时漏包。
+      if (state.red.event && now() >= (state.red.nextCacheAt || 0)) {
+        state.red.nextCacheAt = now() + 100;
+        setTimeout(() => {
+          try { if (state.red.enabled) scanRedCache(); } catch (_) { /* ignore */ }
+        }, 0);
+      }
       state.red.reason = '今日已领 ' + state.red.today + ' 个红包 · ' + redGreenValue() + ' 绿钻';
     };
-    const settle = code => {
+    const finish = ok => {
+      if (settled) return;
+      settled = true;
+      if (state.red.claims[id] === finish) delete state.red.claims[id];
       state.red.pending = Math.max(0, state.red.pending - 1);
-      if (Number(code) === 1) success();
+      if (ok) success();
       else retryRed(id);
+      schedulePump(0);
     };
+    state.red.claims[id] = finish;
     try {
       // 第 4 个参数是游戏的失败回调；传空函数，避免服务器返回 303005 时内部调用 undefined 抛错
       const done = ctx.redPacket[ctx.redCfg.claim](
         id, info[fields.channel], info[fields.type], function () {}
       );
+      const settleValue = value => {
+        const verdict = claimVerdict(value);
+        if (verdict === true) finish(true);
+        else if (verdict === false) finish(false);
+        // null：返回值看不出来，交给 send 包装里的真实响应码
+      };
       if (done && typeof done.then === 'function') {
-        done.then(settle, () => {
-          state.red.pending = Math.max(0, state.red.pending - 1);
-          retryRed(id);
-        });
+        done.then(settleValue, () => finish(false));
       } else {
-        settle(done);
+        settleValue(done);
       }
+      // 兜底：响应码一直没来（没走 send、页面卡住）也别把 pending 卡死
+      setTimeout(() => finish(false), CLAIM_TIMEOUT_MS);
     } catch (cause) {
-      state.red.pending = Math.max(0, state.red.pending - 1);
       state.red.reason = '领取调用失败：' + msgOf(cause);
-      retryRed(id);
+      finish(false);
     }
   }
 
-  function pruneRedSeen() {
+  /** 事件/轮询只负责把红包放进队列；真正发请求由 pumpClaims 按频率控制。 */
+  function requestClaim(info, fromEvent) {
+    if (!state.red.enabled) return false;
+    const id = packetId(info);
+    if (!id) return false;
+    const known = state.red.seen[id];
+    if (known !== undefined && known !== -2) return false;
+    if (state.red.claims[id]) return false;
+    const queue = state.red.queue || (state.red.queue = []);
+    for (const item of queue) {
+      if (item && item.id === id) return false;
+    }
+    if (queue.length >= CLAIM_QUEUE_MAX) return false;
+    queue.push({ info, id, fromEvent: !!fromEvent, at: now() });
+    if (fromEvent) state.red.eventQueued += 1;
+    schedulePump(0);
+    return true;
+  }
+
+  function schedulePump(ms) {
+    if (state.red.pumpTimer) return;
+    state.red.pumpTimer = setTimeout(() => {
+      state.red.pumpTimer = 0;
+      try { pumpClaims(); } catch (_) { /* ignore */ }
+    }, Math.max(0, Number(ms) || 0));
+  }
+
+  /** 按「并发上限 + 请求间隔」把队列里的红包发出去；遇到 303005 自动降速。 */
+  function pumpClaims() {
+    if (!state.red.enabled) return;
+    const queue = state.red.queue || (state.red.queue = []);
+    if (!queue.length) return;
+    const slow = now() < (state.red.slowUntil || 0);
+    const cap = slow ? 1 : CLAIM_MAX_INFLIGHT;
+    const gap = slow
+      ? Math.max(CLAIM_SLOW_GAP_MS, state.red.slowGap || 0)
+      : Math.max(CLAIM_GAP_MS, state.red.gapMs || 0);
+    if (state.red.pending >= cap) {
+      schedulePump(20);
+      return;
+    }
+    const nowMs = now();
+    if (nowMs < (state.red.nextClaimAt || 0)) {
+      schedulePump(Math.max(5, state.red.nextClaimAt - nowMs));
+      return;
+    }
+    while (queue.length && state.red.pending < cap) {
+      const item = queue.shift();
+      if (!item || !item.info) continue;
+      const id = item.id || packetId(item.info);
+      if (!id || state.red.claims[id]) continue;
+      const known = state.red.seen[id];
+      if (known !== undefined && known !== -2) continue;
+      let status = -1;
+      try {
+        status = Number(state.ctx.redPacket[state.ctx.redCfg.status](item.info));
+      } catch (_) { continue; }
+      const claimable = Number((state.ctx.map.statusCodes || {}).claimable);
+      if (status !== claimable) {
+        if (status === 2 || status === 3 || status === 4) state.red.seen[id] = status;
+        continue;
+      }
+      state.red.seen[id] = 9;
+      state.red.lastAt = nowMs;
+      state.red.nextClaimAt = nowMs + gap;
+      if (item.fromEvent) state.red.eventClaimed += 1;
+      claim(item.info);
+      // 一次只发一个；下一个等 finish 或 nextClaimAt 到点再发。
+      break;
+    }
+    if (queue.length) {
+      schedulePump(Math.max(5, (state.red.nextClaimAt || 0) - now()));
+    }
+  }
+
+  function pruneRedSeen(list) {
     const seen = state.red.seen;
     const keys = Object.keys(seen);
     if (keys.length <= RED_SEEN_MAX) return;
-    // 全清会重复问状态，但比重扫整个历史便宜；24 条窗口内重复次数很少
-    state.red.seen = Object.create(null);
-    state.red.retry = Object.create(null);
+    // 只保留还留在聊天窗口里的包：丢掉的都是已经滚出窗口的老记录，
+    // 不会像以前那样「全清之后把 300 条全部重查一遍」卡住新包。
+    const live = Object.create(null);
+    for (const info of list || []) {
+      const id = packetId(info);
+      if (id) live[id] = 1;
+    }
+    for (const id of keys) {
+      if (!live[id]) delete seen[id];
+    }
+    if (state.red.retry) {
+      for (const id of Object.keys(state.red.retry)) {
+        if (!live[id]) delete state.red.retry[id];
+      }
+    }
+    // 窗口本身超过上限时（理论上不会），再丢掉最早的一部分
+    const left = Object.keys(seen);
+    if (left.length > RED_SEEN_MAX) {
+      for (let i = 0; i < left.length - RED_SEEN_MAX; i += 1) delete seen[left[i]];
+    }
   }
 
   /** 按红包自身的发送时间取排序值（新的优先）；没有时间字段就保持原顺序。 */
@@ -683,18 +1076,229 @@ RUNTIME_JS = r"""
     return Number.isFinite(value) ? value : 0;
   }
 
+  /** 统一挑出真正的道具红包：编号必须有，类型字段存在时必须是 1。 */
+  function redValidPacket(packet) {
+    if (!packet || typeof packet !== 'object') return null;
+    const fields = (state.ctx && state.ctx.redCfg && state.ctx.redCfg.fields) || {};
+    if (!fields.id) return null;
+    const id = packet[fields.id];
+    if (id === undefined || id === null || id === '') return null;
+    if (fields.type && packet[fields.type] !== undefined
+      && Number(packet[fields.type]) !== 1) return null;
+    return packet;
+  }
+
+  /** 事件通知 -> 红包详情。兼容参考工具的 hb_xiaoxi/hb_xiangqing 和本项目的 chat.detail/info。 */
+  function redPacketFromNotification(notification) {
+    if (!notification || typeof notification !== 'object') return null;
+    const ctx = state.ctx;
+    if (!ctx) return null;
+    const chatCfg = ctx.chatCfg || {};
+    const redCfg = ctx.redCfg || {};
+    try {
+      const detail = notification[chatCfg.detail];
+      const packet = detail && detail[chatCfg.info];
+      const valid = redValidPacket(packet);
+      if (valid) return valid;
+    } catch (_) { /* 继续找 */ }
+    try {
+      const detailKey = redCfg.hb_xiaoxi || redCfg.detail;
+      const infoKey = redCfg.hb_xiangqing || redCfg.info;
+      if (detailKey && infoKey) {
+        const packet = notification[detailKey]
+          && notification[detailKey][infoKey];
+        const valid = redValidPacket(packet);
+        if (valid) return valid;
+      }
+    } catch (_) { /* 继续找 */ }
+    return redValidPacket(redExtractFromEvent([notification]));
+  }
+
+  /** 从 register/onReceive 源码和事件总线结构里找订阅入口、事件号、缓存字段、每日上限字段。 */
+  function redEventApi(svc, bus) {
+    const out = { sub: '', unsub: '', add: 0, open: 0, cache: '', limits: [] };
+    const map = mapping() || {};
+    const redCfg = map.redPacket || {};
+    const hubCfg = map.hub || {};
+    if (redCfg.subscribe) out.sub = String(redCfg.subscribe);
+    if (redCfg.unsubscribe) out.unsub = String(redCfg.unsubscribe);
+
+    const enums = hubCfg.events ? serviceExport(hubCfg.events) : null;
+    function enumId(name) {
+      if (!enums) return 0;
+      try { if (enums[name] !== undefined) return Number(enums[name]); } catch (_) { /* ignore */ }
+      try {
+        for (const key of Object.keys(enums)) {
+          if (String(enums[key]) === name) return Number(key);
+          if (String(key).toUpperCase() === String(name).toUpperCase()) return Number(enums[key]);
+        }
+      } catch (_) { /* ignore */ }
+      return 0;
+    }
+
+    out.add = Number(redCfg.eventAdd) || busEventId(bus, RED_EVENT_ADD) || enumId(RED_EVENT_ADD);
+    out.open = Number(redCfg.eventOpen) || busEventId(bus, RED_EVENT_OPEN) || enumId(RED_EVENT_OPEN);
+
+    let regSrc = '';
+    try { regSrc = String(svc[redCfg.register] || ''); } catch (_) { /* ignore */ }
+    if (!out.sub && regSrc) {
+      const m = /\.([A-Za-z0-9_$]+)\(\s*[^,;]{0,120}\.ACTIVITY_RED_PACKET_ADD_PACKET/.exec(regSrc);
+      if (m) out.sub = m[1];
+    }
+
+    let recvSrc = '';
+    try { recvSrc = String(svc[redCfg.onReceive] || ''); } catch (_) { /* ignore */ }
+    if (!out.cache) {
+      const m = /this\.([A-Za-z0-9_$]+)\[/.exec(recvSrc);
+      if (m) out.cache = m[1];
+    }
+    if (!out.limits.length && recvSrc) {
+      const re = /this\.([A-Za-z0-9_$]{4})\s*!=\s*[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\)\s*return/g;
+      let m;
+      while ((m = re.exec(recvSrc)) && out.limits.length < 3) out.limits.push(m[1]);
+    }
+
+    const methods = methodsOf(bus);
+    if (!out.sub) {
+      for (const [name, fn] of methods) {
+        const source = String(fn);
+        if (/\.on\s*\(/.test(source) && /event type/.test(source)) {
+          out.sub = name;
+          break;
+        }
+      }
+    }
+    if (!out.unsub) {
+      for (const [name, fn] of methods) {
+        if (/\.off\s*\(/.test(String(fn))) {
+          out.unsub = name;
+          break;
+        }
+      }
+    }
+
+    if (!out.cache) {
+      const detail = (state.ctx && state.ctx.chatCfg && state.ctx.chatCfg.detail) || '';
+      const info = (state.ctx && state.ctx.chatCfg && state.ctx.chatCfg.info) || '';
+      try {
+        for (const key of Object.getOwnPropertyNames(svc)) {
+          const value = svc[key];
+          if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+          const sample = Object.values(value)[0];
+          if (sample && detail && info && sample[detail] && sample[detail][info]) {
+            out.cache = key;
+            break;
+          }
+        }
+      } catch (_) { /* ignore */ }
+    }
+    return out;
+  }
+
+  function redAtDailyLimit() {
+    const ctx = state.ctx;
+    const fields = state.red.limitFields;
+    if (!ctx || !fields || !fields.length) return false;
+    for (const key of fields) {
+      try {
+        const value = Number(ctx.redPacket[key]);
+        if (value === 2 || value === 3) {
+          state.red.limitReason = key;
+          return true;
+        }
+      } catch (_) { /* ignore */ }
+    }
+    return false;
+  }
+
+  /** 事件/缓存路径的统一领取入口：自己查状态、自己触发，不受全局轮询拖累。 */
+  function claimPacketNow(info, fromEvent) {
+    if (!state.red.enabled) return false;
+    const ctx = state.ctx;
+    if (!ctx) return false;
+    const packet = redValidPacket(info);
+    if (!packet) return false;
+    if (redAtDailyLimit()) {
+      state.red.reason = '今日红包已达上限，等待次日恢复';
+      return false;
+    }
+    const id = packetId(packet);
+    if (!id) return false;
+    const known = state.red.seen[id];
+    if (known !== undefined && known !== -2) return false;
+    if (state.red.claims[id]) return false;
+    const claimable = (ctx.map.statusCodes || {}).claimable;
+    let status = -1;
+    try { status = Number(ctx.redPacket[ctx.redCfg.status](packet)); } catch (_) { return false; }
+    if (status !== Number(claimable)) {
+      /* 0/未知状态不缓存，等下一次事件或轮询再查 */
+      if (status === 2 || status === 3 || status === 4) state.red.seen[id] = status;
+      return false;
+    }
+    if (fromEvent) state.red.eventClaimable += 1;
+    return requestClaim(packet, true);
+  }
+
+  /** 扫描游戏自己的红包通知缓存：开启、领取列表更新时补扫，避免漏掉聊天列表更新前的包。 */
+  function scanRedCache() {
+    const ctx = state.ctx;
+    if (!ctx || !state.red.enabled) return 0;
+    const key = state.red.cacheKey;
+    if (!key) return 0;
+    let cache = null;
+    try { cache = ctx.redPacket[key]; } catch (_) { return 0; }
+    if (!cache || typeof cache !== 'object' || Array.isArray(cache)) return 0;
+    let claimed = 0;
+    let list = [];
+    try { list = Object.values(cache); } catch (_) { return 0; }
+    for (const notification of list) {
+      const packet = redPacketFromNotification(notification);
+      if (packet && claimPacketNow(packet)) claimed += 1;
+    }
+    return claimed;
+  }
+
+  /** 关闭事件订阅；保留游戏自身监听，只移除本工具挂的回调。 */
+  function stopRedEvents() {
+    const ctx = state.ctx;
+    const api = state.red.busApi;
+    if (ctx && ctx.hub && api && api.unsub
+      && typeof ctx.hub[api.unsub] === 'function' && state.red.handlers) {
+      for (const item of state.red.handlers) {
+        try { ctx.hub[api.unsub](item.event, item.handler, state.red.owner); } catch (_) { /* ignore */ }
+      }
+    }
+    state.red.handlers = null;
+    state.red.event = false;
+    state.red.subToken = '';
+    if (state.red.pumpTimer) {
+      try { clearTimeout(state.red.pumpTimer); } catch (_) { /* ignore */ }
+      state.red.pumpTimer = 0;
+    }
+    if (state.red.queue) state.red.queue.length = 0;
+  }
+
   function tickRed(force) {
     rollRedDay();
     if (!state.red.enabled || !state.ready) return;
     if (state.red.greenUntil && now() < state.red.greenUntil) syncRedGreen();
-    if (!force && now() - state.red.lastAt < (state.red.gapMs || 0)) return;
-    // 已经有几个请求在飞就别再堆，避免瞬间并发被服务端限流
-    if (state.red.pending >= 12) return;
-    pruneRedSeen();
+    if (redAtDailyLimit()) {
+      state.red.reason = '今日红包已达上限，等待次日恢复';
+      return;
+    }
+    // 事件负责即时触发；轮询继续按设置频率兜底，不能因为事件频繁就停掉。
+    // （实测 ADD_PACKET 事件大量是旧包/不可领包，单靠它会漏新包。）
+
+    // 开启 / 领取列表更新时先补扫游戏自己的通知缓存，比聊天列表更早。
+    if (force) {
+      try { scanRedCache(); } catch (_) { /* ignore */ }
+    }
+
     let list = [];
-    try { list = packetSources(); } catch (_) { return; }
+    try { list = packetSources(force); } catch (_) { return; }
     state.red.available = list.length > 0;
     if (!list.length) return;
+    pruneRedSeen(list);
 
     const claimable = (state.ctx.map.statusCodes || {}).claimable;
     const fields = (state.ctx.redCfg && state.ctx.redCfg.fields) || {};
@@ -703,6 +1307,8 @@ RUNTIME_JS = r"""
     for (const info of list) {
       const id = packetId(info);
       if (!id) continue;
+      if (fields.type && info[fields.type] !== undefined
+        && Number(info[fields.type]) !== 1) continue;
       const known = state.red.seen[id];
       if (known !== undefined && known !== -2) continue;
       if (known === -2) {
@@ -711,9 +1317,14 @@ RUNTIME_JS = r"""
       }
       let status = -1;
       try { status = state.ctx.redPacket[state.ctx.redCfg.status](info); } catch (_) { continue; }
-      if (Number(status) !== Number(claimable)) {
-        state.red.seen[id] = Number(status);
-        if (state.red.retry) delete state.red.retry[id];
+      const code = Number(status);
+      if (code !== Number(claimable)) {
+        // 0 / 未知状态不缓存：红包刚进聊天时状态可能还没同步，
+        // 缓存成「不可领」就永久漏了；只有 2/3/4 是确定结果。
+        if (code === 2 || code === 3 || code === 4) {
+          state.red.seen[id] = code;
+          if (state.red.retry) delete state.red.retry[id];
+        }
         continue;
       }
       candidates.push({ info, id, ts: redTime(info, fields), seq: candidates.length });
@@ -721,23 +1332,8 @@ RUNTIME_JS = r"""
     // 新包优先：刚发出来的 10 个名额都在，老包可能已经快满
     candidates.sort((a, b) => (b.ts - a.ts) || (a.seq - b.seq));
 
-    let picks = 0;
-    for (const item of candidates) {
-      if (state.red.seen[item.id] === 9) continue;
-      state.red.seen[item.id] = 9;  // 先占位，防同一 tick 重复
-      state.red.lastAt = now();
-      claim(item.info);
-      picks += 1;
-      if (picks >= 10) break;
-    }
-
-    // 清掉很久以前的失败记录，避免 map 无限增长
-    const retry = state.red.retry;
-    if (retry) {
-      for (const id of Object.keys(retry)) {
-        if (nowMs - (retry[id].at || 0) > 15000) delete retry[id];
-      }
-    }
+    // 先把这一轮可领的放进队列，pumpClaims 再按服务器频率发。
+    for (const item of candidates) requestClaim(item.info, false);
   }
 
   /** 按当前间隔重启红包定时器（开启/改间隔时用）。 */
@@ -754,80 +1350,69 @@ RUNTIME_JS = r"""
     if (window.__zzAssist) window.__zzAssist.__redTimer = state.redTimer;
   }
 
+  /** 复活专用定时器：可自定义检测间隔（30-1000ms），关闭复活时停掉。 */
+  function resetReviveTimer() {
+    if (state.reviveTimer) {
+      clearInterval(state.reviveTimer);
+      state.reviveTimer = 0;
+    }
+    if (!state.revive.enabled) {
+      if (window.__zzAssist) window.__zzAssist.__reviveTimer = 0;
+      return;
+    }
+    const ms = Math.max(30, Math.min(1000, Number(state.revive.scanMs) || REVIVE_TICK_MS));
+    state.reviveTimer = setInterval(() => {
+      if (!state.revive.enabled || !state.ready) return;
+      try { tickRevive(); } catch (cause) { state.revive.reason = '复活异常：' + msgOf(cause); }
+    }, ms);
+    if (window.__zzAssist) window.__zzAssist.__reviveTimer = state.reviveTimer;
+  }
+
   /**
    * 红包事件钩子：
-   *   1) 新红包的聊天事件一到就立刻抢（不等 60ms 轮询）；
-   *   2) 顺便记下领取请求的服务器返回码，方便判断是「已抢完」还是「请求太快」。
-   * 钩子挂在游戏单例上；重装运行时（同版本不同内容）会先拆掉旧钩子再挂新的。
+   *   1) 优先直接订阅游戏事件总线（参考工具同款）：红包新增事件一到就领，不等轮询；
+   *   2) 订阅不到时才退回「包 onReceive + 重跑 register」的兼容路径；
+   *   3) 同时包 send，记下服务器返回码，判断是「已抢完」还是「请求太快」。
    */
   function installRedHooks() {
     try {
       const ctx = state.ctx;
       if (!ctx || !ctx.redPacket || !ctx.redCfg) return;
       const svc = ctx.redPacket;
-      const token = (typeof STAMP === 'string' ? STAMP : String(VERSION)) + '|' + VERSION;
-      if (svc.__zzRedHookId === token) return;
+      const bus = ctx.hub;
+      const api = redEventApi(svc, bus);
+      const token = [
+        (typeof STAMP === 'string' ? STAMP : String(VERSION)),
+        VERSION,
+        state.build || '',
+        api.sub || '', api.unsub || '', api.add || 0, api.open || 0, api.cache || '',
+      ].join('|');
 
-      // 拆旧钩子（可能是上一套运行时挂的）
-      if (svc.__zzRedHookId) {
+      // 映射/版本变化时先拆掉上一轮挂在事件总线上的回调。
+      if (state.red.subToken && state.red.subToken !== token) {
+        try { stopRedEvents(); } catch (_) { /* ignore */ }
+      }
+      state.red.busApi = api;
+      state.red.cacheKey = api.cache || '';
+      state.red.limitFields = api.limits && api.limits.length ? api.limits : null;
+
+      // 拆旧运行时留下的 onReceive/send 包装。
+      if (svc.__zzRedHookId && svc.__zzRedHookId !== token) {
         try {
           if (svc.__zzOrigRecv && ctx.redCfg.onReceive) {
             svc[ctx.redCfg.onReceive] = svc.__zzOrigRecv;
           }
         } catch (_) { /* ignore */ }
-        try { if (svc.__zzOrigSend && ctx.redCfg.send) svc[ctx.redCfg.send] = svc.__zzOrigSend; } catch (_) { /* ignore */ }
-      }
-      svc.__zzOrigRecv = null;
-      svc.__zzOrigSend = null;
-
-      const recv = ctx.redCfg.onReceive;
-      if (recv && typeof svc[recv] === 'function') {
-        const orig = svc[recv];
-        svc.__zzOrigRecv = orig;
-        svc[recv] = function () {
-          const args = Array.prototype.slice.call(arguments);
-          const result = orig.apply(this, arguments);
-          try {
-            const direct = redExtractFromEvent(args);
-            if (direct) {
-              const id = packetId(direct);
-              // 页面里可能还挂着上一套运行时的监听；关闭后不再抢包，避免重复领取。
-              if (state.red.enabled && id && state.red.seen[id] === undefined) {
-                let claimable = false;
-                try {
-                  const codes = state.ctx.map.statusCodes || {};
-                  claimable = Number(svc[ctx.redCfg.status](direct)) === Number(codes.claimable);
-                } catch (_) { claimable = false; }
-                if (claimable) {
-                  state.red.seen[id] = 9;
-                  claim(direct);
-                  return result;
-                }
-              }
-            }
-            setTimeout(() => { try { tickRed(true); } catch (_) { /* ignore */ } }, 0);
-          } catch (_) { /* ignore */ }
-          return result;
-        };
-
-        // 事件总线在服务初始化时就把 this.PNZP 的函数引用存起来了，之后替换
-        // svc[onReceive] 不会被调用（只能靠 20ms 轮询，人一多就抢不过）。
-        // 这里重跑一次服务自己的注册方法，把包装后的处理函数重新挂到事件总线。
         try {
-          const register = ctx.redCfg.register;
-          const onDetail = ctx.redCfg.onDetail;
-          if (register && typeof svc[register] === 'function') {
-            const origDetail = onDetail ? svc[onDetail] : null;
-            if (onDetail) svc[onDetail] = function () {};
-            try { svc[register](svc); } finally {
-              if (onDetail && origDetail) svc[onDetail] = origDetail;
-            }
-          }
-        } catch (_) { /* 注册失败仍然有轮询兜底 */ }
+          if (svc.__zzOrigSend && ctx.redCfg.send) svc[ctx.redCfg.send] = svc.__zzOrigSend;
+        } catch (_) { /* ignore */ }
+        svc.__zzOrigRecv = null;
+        svc.__zzOrigSend = null;
       }
 
+      // send 包装只装一次，用来识别领取失败 / 统计精确金额。
       const send = ctx.redCfg.send;
-      if (send && typeof svc[send] === 'function') {
+      if (send && typeof svc[send] === 'function' && !svc.__zzOrigSend) {
         const origSend = svc[send];
         svc.__zzOrigSend = origSend;
         svc[send] = function (request) {
@@ -839,18 +1424,30 @@ RUNTIME_JS = r"""
             if (promise && typeof promise.then === 'function'
               && request && request[fields.id] !== undefined
               && request[fields.type] !== undefined) {
+              const claimId = String(request[fields.id]);
+              const finish = state.red.claims[claimId];
               promise.then(resp => {
                 const wrap = resp && respCfg.wrapper ? resp[respCfg.wrapper] : null;
                 const code = wrap && respCfg.code ? Number(wrap[respCfg.code]) : null;
                 if (code !== null && code !== 0) {
                   state.red.lastCode = code;
-                  state.red.lastFailId = String(request[fields.id]);
+                  state.red.lastFailId = claimId;
                   state.red.failReason = '领取失败：服务器返回 ' + code;
+                  if (Number(code) === 303005) {
+                    state.red.slowUntil = now() + CLAIM_SLOW_MS;
+                    state.red.slowGap = CLAIM_SLOW_GAP_MS;
+                    state.red.skipRetry = state.red.skipRetry || Object.create(null);
+                    state.red.skipRetry[claimId] = 1;
+                    state.red.reason = '服务器提示操作太快，已自动降速（这个包不重试）';
+                  }
+                  if (finish) finish(false);
                 } else {
                   creditFromClaimResponse(request, resp);
+                  if (finish) finish(true);
                 }
               }, () => {
                 state.red.failReason = '领取请求失败（网络）';
+                if (finish) finish(false);
               });
             }
           } catch (_) { /* ignore */ }
@@ -858,8 +1455,94 @@ RUNTIME_JS = r"""
         };
       }
 
+      // ---- 优先：直接订阅游戏事件总线（NHJB.IZBA / KCAR.NENM ...） ----
+      let subscribed = state.red.event && state.red.subToken === token;
+      if (!subscribed && bus && api.sub && typeof bus[api.sub] === 'function'
+        && (api.add || api.open)) {
+        state.red.owner = state.red.owner || {};
+        const handlers = [];
+        const onNew = function (notification) {
+          state.red.eventAt = now();
+          state.red.eventCount += 1;
+          state.red.newCount += 1;
+          if (!state.red.enabled) return;
+          try {
+            const packet = redPacketFromNotification(notification);
+            if (!packet) {
+              state.red.eventMiss += 1;
+              setTimeout(() => { try { tickRed(true); } catch (_) { /* ignore */ } }, 30);
+              return;
+            }
+            state.red.eventPackets += 1;
+            if (claimPacketNow(packet, true)) return;
+            // 事件先到、状态/聊天还没同步时，短延迟让轮询补一次
+            setTimeout(() => { try { tickRed(true); } catch (_) { /* ignore */ } }, 30);
+          } catch (_) { /* ignore */ }
+        };
+        const onOpen = function () {
+          // 注意：领取列表事件很频繁，不能拿它来抑制轮询；只用来低频补扫缓存。
+          state.red.eventCount += 1;
+          state.red.openCount += 1;
+          if (!state.red.enabled) return;
+          if (now() < (state.red.nextCacheAt || 0)) return;
+          state.red.nextCacheAt = now() + 500;
+          try {
+            setTimeout(() => { try { scanRedCache(); } catch (_) { /* ignore */ } }, 0);
+          } catch (_) { /* ignore */ }
+        };
+        if (api.add) {
+          try {
+            bus[api.sub](api.add, onNew, state.red.owner);
+            handlers.push({ event: api.add, handler: onNew });
+            subscribed = true;
+          } catch (_) { /* 退回到 receive 包装 */ }
+        }
+        if (subscribed && api.open && api.open !== api.add) {
+          try {
+            bus[api.sub](api.open, onOpen, state.red.owner);
+            handlers.push({ event: api.open, handler: onOpen });
+          } catch (_) { /* 只影响领取列表补扫，不影响新包事件 */ }
+        }
+        state.red.handlers = handlers;
+        state.red.subToken = subscribed ? token : '';
+        state.red.event = subscribed;
+      }
+
+      // ---- 兜底：订阅不到时沿用原来的 onReceive + register 路径 ----
+      if (!subscribed) {
+        const recv = ctx.redCfg.onReceive;
+        if (recv && typeof svc[recv] === 'function' && !svc.__zzOrigRecv) {
+          const orig = svc[recv];
+          svc.__zzOrigRecv = orig;
+          svc[recv] = function () {
+            const args = Array.prototype.slice.call(arguments);
+            const result = orig.apply(this, arguments);
+            try {
+              const direct = redExtractFromEvent(args);
+              if (direct && claimPacketNow(direct)) return result;
+              setTimeout(() => { try { tickRed(true); } catch (_) { /* ignore */ } }, 0);
+            } catch (_) { /* ignore */ }
+            return result;
+          };
+
+          // 事件总线可能已经保存了旧函数引用，重跑一次服务自己的注册方法。
+          try {
+            const register = ctx.redCfg.register;
+            const onDetail = ctx.redCfg.onDetail;
+            if (register && typeof svc[register] === 'function') {
+              const origDetail = onDetail ? svc[onDetail] : null;
+              if (onDetail) svc[onDetail] = function () {};
+              try { svc[register](svc); } finally {
+                if (onDetail && origDetail) svc[onDetail] = origDetail;
+              }
+            }
+          } catch (_) { /* 注册失败仍然有轮询兜底 */ }
+        }
+      }
+
       svc.__zzRedHookId = token;
       state.red.hookId = token;
+      try { resetRedTimer(); } catch (_) { /* ignore */ }
     } catch (_) { /* 钩子失败不影响轮询兜底 */ }
   }
 
@@ -917,6 +1600,738 @@ RUNTIME_JS = r"""
     if (cfg.changing && ctx.holder[cfg.changing]) return false;
     if (ctx.holder[cfg.scene] !== ctx.state) return false;
     return true;
+  }
+
+  /* ---- 解锁迷雾：隐藏当前地图的雾层 ---- */
+
+  function fogNodeAlive(node) {
+    return !!node && (node.isValid === undefined || node.isValid);
+  }
+
+  /** 当前场景里的雾层：mistLayer / mistShadowLayer（都带 cc.TiledLayer）。 */
+  function fogLayerNodes() {
+    const out = [];
+    try {
+      const scene = window.cc && window.cc.director && window.cc.director.getScene
+        ? window.cc.director.getScene() : null;
+      if (!scene) return out;
+      const stack = [scene];
+      while (stack.length) {
+        const node = stack.pop();
+        if (!node) continue;
+        const name = String(node.name || '');
+        if (/mist|fog/i.test(name)) {
+          const comps = node.components || node._components || [];
+          let tiled = false;
+          for (let i = 0; i < comps.length; i += 1) {
+            const cls = comps[i] && comps[i].__classname__;
+            if (cls === 'cc.TiledLayer') { tiled = true; break; }
+          }
+          if (!tiled && typeof node.getComponent === 'function' && window.cc) {
+            try { tiled = !!node.getComponent(window.cc.TiledLayer); } catch (_) { tiled = false; }
+          }
+          if (tiled) out.push(node);
+        }
+        const children = node.children || [];
+        for (let i = 0; i < children.length; i += 1) stack.push(children[i]);
+      }
+    } catch (_) { /* 场景还没加载 */ }
+    return out;
+  }
+
+  function hideFogLayers() {
+    if (!state.fog.enabled) return;
+    const hidden = state.fog.hidden || (state.fog.hidden = []);
+    const alive = [];
+    for (const entry of hidden) {
+      if (entry && fogNodeAlive(entry.node)) alive.push(entry);
+    }
+    state.fog.hidden = alive;
+    for (const node of fogLayerNodes()) {
+      if (!fogNodeAlive(node)) continue;
+      let already = false;
+      for (const entry of state.fog.hidden) {
+        if (entry.node === node) { already = true; break; }
+      }
+      if (already) continue;
+      state.fog.hidden.push({ node, active: !!node.active });
+      try { node.active = false; } catch (_) { /* ignore */ }
+    }
+    state.fog.reason = '迷雾已解锁';
+  }
+
+  function restoreFogLayers() {
+    const hidden = state.fog.hidden || [];
+    for (const entry of hidden) {
+      try {
+        if (entry && entry.active && fogNodeAlive(entry.node)) entry.node.active = true;
+      } catch (_) { /* ignore */ }
+    }
+    state.fog.hidden = [];
+    state.fog.reason = '迷雾已恢复';
+  }
+
+  function tickFog() {
+    if (state.fog.enabled) {
+      hideFogLayers();
+    } else if (state.fog.hidden && state.fog.hidden.length) {
+      restoreFogLayers();
+    }
+  }
+
+  /* ---- 实验：远程攻击（只改客户端半径，服务端可能校验） ---- */
+
+  function longRangeConfig() {
+    const map = mapping() || {};
+    return (map.combat && map.combat.longRange) || null;
+  }
+
+  function eachHeroUnit(callback) {
+    try {
+      const ctx = mapContext();
+      ctx.units[ctx.cfg.each](function (_index, unit) {
+        try {
+          if (unit && Number(unit[ctx.cfg.unit.camp]) === 2) callback(unit);
+        } catch (_) { /* ignore */ }
+        return false;
+      });
+    } catch (_) { /* 还没进地图 */ }
+  }
+
+  function applyLongRange() {
+    const cfg = longRangeConfig();
+    if (!cfg) throw Error('当前游戏版本没有「远程攻击」实验映射');
+    const fields = Array.isArray(cfg.fields) ? cfg.fields : [];
+    const value = Number(cfg.value) || 5000;
+    const mapCfg = mapConfig();
+    const attrKey = mapCfg.unitAttr || 'LAWT';
+    const saved = state.longRange.saved || (state.longRange.saved = []);
+    eachHeroUnit(function (unit) {
+      const attr = unit && unit[attrKey];
+      if (!attr) return;
+      const config = cfg.config ? attr[cfg.config] : attr;
+      const targets = [attr, config].filter(Boolean);
+      for (const obj of targets) {
+        for (const field of fields) {
+          if (obj[field] === undefined) continue;
+          let already = false;
+          for (const entry of saved) {
+            if (entry.obj === obj && entry.field === field) { already = true; break; }
+          }
+          if (!already) saved.push({ obj, field, value: obj[field] });
+          try { obj[field] = value; } catch (_) { /* ignore */ }
+        }
+      }
+    });
+    state.longRange.saved = saved;
+    state.longRange.reason = '实验远程攻击已开启（半径 ' + value + '）';
+  }
+
+  function restoreLongRange() {
+    const saved = state.longRange.saved || [];
+    for (const entry of saved) {
+      try { if (entry.obj) entry.obj[entry.field] = entry.value; } catch (_) { /* ignore */ }
+    }
+    state.longRange.saved = [];
+    state.longRange.reason = '远程攻击已关闭';
+  }
+
+  function tickLongRange() {
+    if (state.longRange.enabled) {
+      try { applyLongRange(); } catch (_) { /* 等待进地图 */ }
+    } else if (state.longRange.saved && state.longRange.saved.length) {
+      restoreLongRange();
+    }
+  }
+
+  /* ---- BOSS 掉落宝箱 ---- */
+
+  let chestServiceCache = null;
+
+  function chestConfig() {
+    const build = mapping();
+    if (!build || !build.chest) throw Error('当前版本还没有自动宝箱映射');
+    return build.chest;
+  }
+
+  /** 自动宝箱服务：当前版本从 LTID 服务表里取 AUYX（SurpriseChest 模块）。 */
+  function chestService() {
+    if (chestServiceCache && typeof chestServiceCache.OUSX === 'function') {
+      return chestServiceCache;
+    }
+    const info = chestConfig();
+    const moduleName = info.registryModule || 'chunks:///_virtual/LTID.ts';
+    const registryName = info.registry || 'LTID';
+    const module = window.System && typeof window.System.get === 'function'
+      ? window.System.get(moduleName) : null;
+    const registry = module && typeof module[registryName] === 'function'
+      ? module[registryName]() : null;
+    const serviceName = info.service || 'AUYX';
+    const service = registry && typeof registry.get === 'function'
+      ? registry.get(serviceName) : null;
+    const openName = info.open || 'OUSX';
+    if (!service || typeof service[openName] !== 'function') {
+      throw Error('当前版本没有找到自动宝箱服务（' + serviceName + '）');
+    }
+    chestServiceCache = service;
+    return service;
+  }
+
+  /** 当前地图 ID + 当前位置 ID；宝箱按「地图 + 位置」挂在服务端。 */
+  function chestContext() {
+    const cfg = mapConfig();
+    const info = chestConfig();
+    const holder = window[cfg.holder];
+    const view = holder && holder[cfg.scene];
+    if (!view) throw Error('还没进入地图');
+    const mapId = Number(view[cfg.mapId]);
+    const locHolder = info.locHolder || 'LXVH';
+    const locKey = info.locId || 'VGHO';
+    const loc = view[locHolder];
+    const locId = Number(loc && loc[locKey]);
+    if (!mapId || !locId) throw Error('当前地图位置还没就绪');
+    return { mapId, locId, view };
+  }
+
+  // 已开 / 暂缓的地图宝箱只按「当前地图+位置」记账，换图自动清空
+  let chestScope = '';
+  const chestDone = Object.create(null);
+  const chestRetry = Object.create(null);
+  const chestFails = Object.create(null);
+
+  function ensureChestScope(ctx) {
+    const key = ctx.mapId + ':' + ctx.locId;
+    if (key === chestScope) return;
+    chestScope = key;
+    chestCloseUntil = 0;
+    for (const k in chestDone) delete chestDone[k];
+    for (const k in chestRetry) delete chestRetry[k];
+    for (const k in chestFails) delete chestFails[k];
+  }
+
+  /** 玩家当前世界坐标：优先取当前角色，其次取模板 1 的队长单位。 */
+  function chestPlayerPos(view) {
+    try {
+      const player = view && view.ZSQK;
+      if (player && typeof player.QFJJ === 'function') {
+        const p = player.QFJJ();
+        if (p && isFinite(Number(p.x)) && isFinite(Number(p.y))) {
+          return { x: Number(p.x), y: Number(p.y) };
+        }
+      }
+    } catch (_) { /* 继续用兜底 */ }
+    try {
+      const ctx = mapContext();
+      let found = null;
+      ctx.units[ctx.cfg.each]((i, unit) => {
+        if (unit && Number(unit[ctx.cfg.unit.template]) === 1) {
+          found = { x: Number(unit[ctx.cfg.unit.x]), y: Number(unit[ctx.cfg.unit.y]) };
+          return true;
+        }
+        return false;
+      });
+      return found;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** 地图对象（Tiled 坐标）→ 世界坐标，算法与游戏内 HAXV 一致；不修改原对象。 */
+  function chestWorldPos(point, tiled) {
+    if (!point) return null;
+    const x = Number(point.x);
+    const y = Number(point.y);
+    if (!isFinite(x) || !isFinite(y)) return null;
+    if (point.initPos) return { x, y };
+    const scale = Number(tiled && tiled.STOR) || 0.8333333333333334;
+    const zero = Number(tiled && tiled.ZHCQ) || 0;
+    return { x: (x - y) * scale, y: zero - (x + y) / 2 };
+  }
+
+  /** 找当前位置上离玩家最近、且没开过的地图宝箱；返回 {best, total, radius}。 */
+  function chestPointTarget(ctx, service, info) {
+    const view = ctx.view;
+    const guide = view[info.guide || 'FYVD'];
+    if (!guide) throw Error('宝箱指引还没就绪');
+    const points = guide[info.points || 'FJHK'];
+    if (!points || typeof points.get !== 'function') throw Error('宝箱数据还没就绪');
+    const list = points.get(ctx.locId) || [];
+    if (!list.length) return { best: null, total: 0, radius: 0 };
+    const tiled = view[info.tiled || 'JRQV'] && view[info.tiled || 'JRQV'][info.tiledMap || 'BIAY'];
+    const player = chestPlayerPos(view);
+    if (!player || !tiled) return { best: null, total: list.length, radius: 0 };
+    const openedName = info.opened || 'JTFU';
+    const radius = Math.max(1, Number(info.radius) || 320);
+    const ts = now();
+    let best = null;
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      const pklj = entry.PKLJ;
+      if (!pklj || chestDone[pklj]) continue;
+      if (chestRetry[pklj] && chestRetry[pklj] > ts) continue;
+      if (typeof service[openedName] === 'function' && service[openedName](ctx.mapId, pklj)) continue;
+      const wp = chestWorldPos(entry.TTPX, tiled);
+      if (!wp) continue;
+      const dist = Math.hypot(wp.x - player.x, wp.y - player.y);
+      if (!best || dist < best.dist) {
+        best = { pklj, zskd: entry.ZSKD, dist, within: dist <= radius };
+      }
+    }
+    return { best, total: list.length, radius };
+  }
+
+  /** 服务端当前位置上仍存在的普通宝箱；BOSS 掉落的箱子通常在这里。 */
+  function chestServerTarget(ctx, service, info) {
+    const store = service[info.store || 'CCXU'];
+    const points = store && store[info.storeName || 'SSUP'];
+    if (!points) return null;
+    const prefix = info.pointPrefix || 'chest';
+    const openedName = info.opened || 'JTFU';
+    const ts = now();
+    const pick = (list) => {
+      if (!list || !list.length) return null;
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
+        if (!entry) continue;
+        if (entry.visible === false) continue;
+        const pid = String(entry.pointID || entry.PKLJ || '');
+        if (!pid || pid.indexOf(prefix) !== 0) continue;
+        if (chestDone[pid]) continue;
+        if (chestRetry[pid] && chestRetry[pid] > ts) continue;
+        if (typeof service[openedName] === 'function' && service[openedName](ctx.mapId, pid)) continue;
+        const id = Number(pid.slice(prefix.length));
+        if (!isFinite(id) || id <= 0) continue;
+        return { pklj: pid, zskd: id, source: 'server' };
+      }
+      return null;
+    };
+    // 1) 服务端当前会话的地图点表（最准）
+    const mapName = info.pointsMap || 'MVLO';
+    const map = points[mapName];
+    if (map && typeof map.get === 'function') {
+      const byLoc = map.get(ctx.mapId);
+      if (byLoc && typeof byLoc.get === 'function') {
+        const hit = pick(byLoc.get(ctx.locId));
+        if (hit) return hit;
+      }
+    }
+    // 2) 交互状态表兜底
+    const atName = info.pointsAt || 'ANAB';
+    if (typeof points[atName] === 'function') {
+      let list = null;
+      try { list = points[atName](ctx.mapId, ctx.locId); } catch (_) { list = null; }
+      const hit = pick(list);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  /** 服务端地图点表里指定前缀的点（带世界坐标/距离）。 */
+  function chestServerPoints(ctx, service, info, prefix) {
+    const store = service[info.store || 'CCXU'];
+    const points = store && store[info.storeName || 'SSUP'];
+    if (!points) return [];
+    const mapName = info.pointsMap || 'MVLO';
+    const map = points[mapName];
+    if (!map || typeof map.get !== 'function') return [];
+    const byLoc = map.get(ctx.mapId);
+    if (!byLoc || typeof byLoc.get !== 'function') return [];
+    const list = byLoc.get(ctx.locId) || [];
+    const tiled = ctx.view[info.tiled || 'JRQV'] && ctx.view[info.tiled || 'JRQV'][info.tiledMap || 'BIAY'];
+    const player = chestPlayerPos(ctx.view);
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (!entry) continue;
+      const pid = String(entry.pointID || entry.PKLJ || '');
+      if (!prefix || pid.indexOf(prefix) !== 0) continue;
+      const wp = chestWorldPos(entry, tiled);
+      const dist = (wp && player) ? Math.hypot(wp.x - player.x, wp.y - player.y) : null;
+      out.push({ pid, entry, wp, dist });
+    }
+    return out;
+  }
+
+  /** 最近的“惊喜宝箱”（服务端刷的宝箱）；距离超出范围时只显示距离，不发开箱请求。 */
+  function chestSurpriseTarget(ctx, service, info) {
+    const prefix = info.surprisePrefix || 'SurpriseChest';
+    const list = chestServerPoints(ctx, service, info, prefix);
+    const radius = Math.max(1, Number(info.surpriseRadius) || 320);
+    const ts = now();
+    let best = null;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (chestDone[item.pid]) continue;
+      if (chestRetry[item.pid] && chestRetry[item.pid] > ts) continue;
+      if (item.dist === null) continue;
+      if (!best || item.dist < best.dist) {
+        best = { pklj: item.pid, dist: item.dist, within: item.dist <= radius, radius, wp: item.wp };
+      }
+    }
+    return best;
+  }
+
+  /** 开箱响应里的错误码：0 表示成功；取不到响应时返回 null。 */
+  function chestResultCode(res) {
+    if (!res || typeof res !== 'object') return null;
+    const honc = res.HONC;
+    if (!honc || typeof honc !== 'object') return null;
+    const code = Number(honc.YEFP);
+    return isFinite(code) ? code : null;
+  }
+
+  // 自动走向宝箱：用游戏自己的移动接口（默认 XJSY(角度)），每帧修正方向
+  let chestWalk = null;
+
+  function chestMoveApi(info) {
+    const cfg = mapConfig();
+    const holder = window[cfg.holder];
+    const name = info.move || 'XJSY';
+    return holder && typeof holder[name] === 'function' ? { holder, name } : null;
+  }
+
+  function chestStopWalk() {
+    if (!chestWalk) return;
+    chestForceStop();
+  }
+
+  /** 强制停下移动（开关关闭、全部关闭、或残留移动时用）。 */
+  function chestForceStop() {
+    chestWalk = null;
+    try {
+      const info = chestConfig();
+      const api = chestMoveApi(info);
+      if (api) api.holder[api.name](0);
+    } catch (_) { /* ignore */ }
+  }
+
+  // 宝箱按钮 / 领取面板：直接点，不走动
+  let chestFuncScanAt = 0;
+  let chestFuncBusy = false;
+  let chestFuncUntil = 0;
+  let chestCloseUntil = 0;
+
+  function chestFindNode(name, activeOnly) {
+    const scene = window.cc && window.cc.director && window.cc.director.getScene();
+    if (!scene) return null;
+    const stack = [scene];
+    while (stack.length) {
+      const n = stack.pop();
+      if (!n) continue;
+      if (n.name === name && (!activeOnly || n.activeInHierarchy)) return n;
+      const kids = n.children || [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+    return null;
+  }
+
+  function chestFindPreview(fc) {
+    const node = chestFindNode(fc.preview || 'FunctionChestPreviewView', true);
+    if (!node) return null;
+    const method = fc.claimMethod || 'QJRN';
+    const comps = node._components || [];
+    for (let i = 0; i < comps.length; i++) {
+      if (comps[i] && typeof comps[i][method] === 'function') return comps[i];
+    }
+    return null;
+  }
+
+  function chestFindButton(fc) {
+    const view = chestFindNode(fc.buttonView || 'MapButtonView', true);
+    if (!view) return null;
+    const prefix = fc.buttonPrefix || 'BuildingButton';
+    const compName = fc.buttonComponent || 'PMKC';
+    const funcId = Number(fc.functionId) || 0;
+    const kids = view.children || [];
+    for (let i = 0; i < kids.length; i++) {
+      const n = kids[i];
+      if (!n || String(n.name).indexOf(prefix) !== 0 || !n.activeInHierarchy) continue;
+      let comp = null;
+      const comps = n._components || [];
+      for (let j = 0; j < comps.length; j++) {
+        try { if (window.cc.js.getClassName(comps[j]) === compName) { comp = comps[j]; break; } } catch (_) {}
+      }
+      if (!comp || !comp.GNBU) continue;
+      let qhuf = 0;
+      try { qhuf = Number(comp.GNBU.FWJW && comp.GNBU.FWJW.QHUF) || 0; } catch (_) {}
+      if (funcId && qhuf !== funcId) continue;
+      const btnNode = (n.children || []).find(k => k && k.name === 'Button') || n;
+      return { node: btnNode, parent: n, unit: comp.GNBU };
+    }
+    return null;
+  }
+
+  /** 领取后可能弹“获得奖励”页，自动把它点掉。 */
+  function chestCloseRewardPopup() {
+    // 「恭喜获得」页：点蒙层空白处关闭
+    const modal = chestFindNode('Modal_RewardDisplayView', true);
+    if (modal) {
+      const comps = modal._components || [];
+      let btn = null;
+      for (let i = 0; i < comps.length; i++) {
+        try { if (window.cc.js.getClassName(comps[i]) === 'cc.Button') { btn = comps[i]; break; } } catch (_) {}
+      }
+      try { modal.emit('click', btn || modal); return true; } catch (_) { /* 继续兜底 */ }
+    }
+    const reward = chestFindNode('RewardDisplayView', true);
+    if (reward) {
+      const comps = reward._components || [];
+      let comp = null;
+      for (let i = 0; i < comps.length; i++) {
+        try { if (window.cc.js.getClassName(comps[i]) === 'TEKM') { comp = comps[i]; break; } } catch (_) {}
+      }
+      try {
+        if (comp && typeof comp.LLVX === 'function') comp.LLVX();
+        else reward.emit('click', comp || reward);
+        return true;
+      } catch (_) { /* 继续兜底 */ }
+    }
+    const popup = chestFindNode('Popup', true);
+    if (!popup) return false;
+    const skip = { TopView: 1, SaveArea: 1, FunctionChestPreviewView: 1 };
+    const words = ['确定', '确认', '继续', '点击继续', '关闭', '好的', '知道了', '点击关闭'];
+    const views = popup.children || [];
+    for (let v = 0; v < views.length; v++) {
+      const view = views[v];
+      if (!view || !view.activeInHierarchy || skip[view.name]) continue;
+      let hit = null;
+      let fallback = null;
+      const stack = [view];
+      let guard = 0;
+      while (stack.length && guard < 600) {
+        guard += 1;
+        const n = stack.pop();
+        if (!n || n.activeInHierarchy === false) continue;
+        const comps = n._components || [];
+        for (let i = 0; i < comps.length; i++) {
+          let cls = '';
+          try { cls = window.cc.js.getClassName(comps[i]); } catch (_) { cls = ''; }
+          if (cls === 'cc.Button' && !fallback) fallback = { node: n, comp: comps[i] };
+          if (cls === 'cc.Label') {
+            const text = String(comps[i].string || '').trim();
+            if (words.indexOf(text) >= 0) { hit = n; break; }
+          }
+        }
+        if (hit) break;
+        const kids = n.children || [];
+        for (let j = 0; j < kids.length; j++) stack.push(kids[j]);
+      }
+      let target = null;
+      if (hit) {
+        let p = hit;
+        let btn = null;
+        while (p && p !== popup) {
+          const cs = p._components || [];
+          for (let i = 0; i < cs.length; i++) {
+            try { if (window.cc.js.getClassName(cs[i]) === 'cc.Button') { btn = cs[i]; break; } } catch (_) {}
+          }
+          if (btn) break;
+          p = p.parent;
+        }
+        target = { node: (btn && btn.node) || hit, comp: btn || null };
+      } else if (fallback && /Reward|Result|Award|Obtain|Chest|Tips/i.test(String(view.name))) {
+        target = fallback;
+      }
+      if (target) {
+        try { target.node.emit('click', target.comp || target.node); return true; } catch (_) { /* next */ }
+      }
+    }
+    return false;
+  }
+
+
+  function tickFunctionChest(ctx, service, info) {
+    const fc = info.functionChest;
+    if (!fc) return false;
+    const box = state.chest;
+    const ts = now();
+    if (chestFuncBusy && ts > chestFuncUntil) chestFuncBusy = false;
+    if (ts < chestCloseUntil) {
+      if (!chestFuncBusy && chestCloseRewardPopup()) chestCloseUntil = now() + 600;
+      return true;
+    }
+    if (ts < chestFuncScanAt) return chestFuncBusy;
+    chestFuncScanAt = ts + 350;
+    if (chestFuncBusy) return true;
+
+    const preview = chestFindPreview(fc);
+    if (preview) {
+      if (typeof service.VAFR === 'function') {
+        try {
+          if (service.VAFR()) { box.reason = '宝箱次数已用完'; return true; }
+        } catch (_) { /* ignore */ }
+      }
+      // 有双倍按钮就先双倍，没有了再普通领取
+      let method = fc.claimMethod || 'QJRN';
+      let doubled = false;
+      try {
+        const dbl = preview[fc.doubleButton || 'QXRJ'];
+        if (dbl && dbl.node && dbl.node.activeInHierarchy) {
+          method = fc.doubleMethod || 'QVRI';
+          doubled = true;
+        }
+      } catch (_) { doubled = false; }
+      chestFuncBusy = true;
+      chestFuncUntil = ts + Math.max(5000, Number(fc.claimTimeoutMs) || 20000);
+      box.reason = doubled ? '正在双倍领取宝箱…' : '正在领取宝箱…';
+      Promise.resolve(preview[method]()).then(() => {
+        box.count += 1;
+        box.lastAt = now();
+        box.reason = (doubled ? '已双倍领取宝箱（' : '已领取宝箱（') + box.count + ' 次）';
+        chestFuncBusy = false;
+        chestCloseUntil = now() + 3500;
+      }).catch((cause) => {
+        chestFuncBusy = false;
+        chestCloseUntil = now() + 2000;
+        box.reason = '领取宝箱失败：' + msgOf(cause);
+      });
+      return true;
+    }
+
+    if (typeof service.VAFR === 'function') {
+      try {
+        if (service.VAFR()) { box.reason = '宝箱次数已用完'; return true; }
+      } catch (_) { /* ignore */ }
+    }
+
+    const btn = chestFindButton(fc);
+    if (btn) {
+      if (ts < box.nextAt) return true;
+      box.nextAt = ts + Math.max(600, Number(fc.intervalMs) || 1200);
+      try {
+        const comps = btn.node._components || [];
+        let btnComp = null;
+        for (let i = 0; i < comps.length; i++) {
+          try { if (window.cc.js.getClassName(comps[i]) === 'cc.Button') { btnComp = comps[i]; break; } } catch (_) {}
+        }
+        btn.node.emit('click', btnComp || btn.node);
+        box.reason = '发现宝箱按钮，已点击';
+      } catch (cause) {
+        box.reason = '点宝箱按钮失败：' + msgOf(cause);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function tickChest() {
+    const box = state.chest;
+    if (!box.enabled) {
+      chestStopWalk();
+      return;
+    }
+    let service, ctx, info;
+    try {
+      info = chestConfig();
+      service = chestService();
+      ctx = chestContext();
+    } catch (cause) {
+      chestStopWalk();
+      box.reason = '等待地图：' + msgOf(cause);
+      return;
+    }
+    ensureChestScope(ctx);
+
+    // 0) 地图上的“宝箱”按钮 / 领取面板：优先直接点，不走动
+    try {
+      if (tickFunctionChest(ctx, service, info)) { chestStopWalk(); return; }
+    } catch (_) { /* 不影响后面的兜底逻辑 */ }
+
+    const openRadius = Math.max(10, Number(info.openRadius) || 45);
+
+    // 1) 服务端刷的“惊喜宝箱”：只在已经到旁边时开，绝不移动人物
+    let surprise = null;
+    try { surprise = chestSurpriseTarget(ctx, service, info); } catch (_) { surprise = null; }
+
+    if (surprise) {
+      if (surprise.dist <= openRadius) {
+        chestStopWalk();
+        if (box.busy || now() < box.nextAt) return;
+        box.nextAt = now() + Math.max(2000, Number(box.intervalMs) || 8000);
+        box.busy = true;
+        box.reason = '正在开宝箱（惊喜宝箱）…';
+        try {
+          const pending = service[info.open || 'OUSX'](ctx.mapId, ctx.locId);
+          box.count += 1;
+          box.lastAt = now();
+          box.busy = false;
+          chestRetry[surprise.pklj] = now() + 15000;
+          box.reason = '已发送开宝箱请求（' + box.count + ' 次）';
+          if (pending && typeof pending.then === 'function') {
+            pending
+              .then((res) => {
+                const code = chestResultCode(res);
+                if (code === null) { box.reason = '已尝试开启宝箱（' + box.count + ' 次）'; return; }
+                if (code === 0) { box.reason = '已开启宝箱（' + box.count + ' 次）'; return; }
+                box.reason = '开宝箱失败：错误码 ' + code;
+              })
+              .catch((cause) => { box.reason = '开宝箱失败：' + msgOf(cause); });
+          }
+        } catch (cause) {
+          box.busy = false;
+          box.reason = '开宝箱失败：' + msgOf(cause);
+        }
+        return;
+      }
+      chestStopWalk();
+      box.reason = '惊喜宝箱距离 ' + Math.round(surprise.dist) + '（不会移动人物）';
+      return;
+    }
+
+    // 2) 普通地图宝箱：已经在范围内才开（这类箱子服务端未必认，失败会显示错误码）
+    chestStopWalk();
+    let near = null;
+    let serverTarget = null;
+    try { serverTarget = chestServerTarget(ctx, service, info); } catch (_) { serverTarget = null; }
+    if (!serverTarget) {
+      try { near = chestPointTarget(ctx, service, info); } catch (_) { near = null; }
+    }
+    const target = serverTarget || (near && near.best && near.best.within ? near.best : null);
+
+    if (!target) {
+      if (near && near.best) {
+        box.reason = '监控中：附近没有可开的宝箱（最近 ' + Math.round(near.best.dist) + '，范围 ' + near.radius + '）';
+      } else {
+        box.reason = '监控中：当前地图暂时没有宝箱';
+      }
+      return;
+    }
+    if (box.busy || now() < box.nextAt) return;
+    box.nextAt = now() + Math.max(2000, Number(box.intervalMs) || 8000);
+    box.busy = true;
+    box.reason = '正在开宝箱（' + target.pklj + '）…';
+    try {
+      const pending = service[info.interact || 'NYJR'](target.zskd, ctx.mapId, ctx.locId);
+      box.count += 1;
+      box.lastAt = now();
+      box.busy = false;
+      if (target.source === 'server') chestRetry[target.pklj] = now() + 15000;
+      else chestDone[target.pklj] = 1;
+      box.reason = '已发送开宝箱请求（' + target.pklj + '）';
+      if (pending && typeof pending.then === 'function') {
+        pending
+          .then((res) => {
+            const code = chestResultCode(res);
+            if (code === null) { box.reason = '已尝试开启宝箱（' + box.count + ' 次）'; return; }
+            if (code === 0) { box.reason = '已开启宝箱（' + box.count + ' 次）'; return; }
+            delete chestDone[target.pklj];
+            chestFails[target.pklj] = (chestFails[target.pklj] || 0) + 1;
+            if (chestFails[target.pklj] >= 3) chestDone[target.pklj] = 1;
+            chestRetry[target.pklj] = now() + 60000;
+            box.reason = '开宝箱失败：错误码 ' + code;
+          })
+          .catch((cause) => {
+            delete chestDone[target.pklj];
+            chestFails[target.pklj] = (chestFails[target.pklj] || 0) + 1;
+            if (chestFails[target.pklj] >= 3) chestDone[target.pklj] = 1;
+            chestRetry[target.pklj] = now() + 60000;
+            box.reason = '开宝箱失败：' + msgOf(cause);
+          });
+      }
+    } catch (cause) {
+      box.busy = false;
+      box.reason = '开宝箱失败：' + msgOf(cause);
+    }
   }
 
   /** BOSS 关键字 / 编号：映射表给默认值，界面上填的覆盖项优先。 */
@@ -2051,7 +3466,7 @@ RUNTIME_JS = r"""
     box.reason = '手动复活中…';
     leaveBattle();
     const tMemk = now();
-    while (now() - tMemk < 800) {
+    while (now() - tMemk < memkWaitMs()) {
       await new Promise(r => setTimeout(r, 40));
       if (deadHeroCount() === 0) {
         box.count += 1;
@@ -2234,6 +3649,21 @@ RUNTIME_JS = r"""
       if (world && typeof world.MEMK === 'function') world.MEMK();
       return true;
     } catch (_) { return false; }
+  }
+
+  /** 调 MEMK 后等原地复活的时长：界面上可自定义，0 = 不等待直接走营地。 */
+  function memkWaitMs() {
+    let ms = Number(state.revive.memkMs);
+    if (!Number.isFinite(ms)) ms = 800;
+    return Math.max(0, Math.min(5000, ms));
+  }
+
+  /** 每次复活完成后的冷却：界面上可自定义，0 = 不等待。 */
+  function reviveCooldownMs(minMs) {
+    let ms = Number(state.revive.cooldownMs);
+    if (!Number.isFinite(ms)) ms = 500;
+    ms = Math.max(0, Math.min(5000, ms));
+    return Math.max(Number(minMs) || 0, ms);
   }
 
   /** 发传送请求但不等加载结束：服务端收到就生效，位置通常 0.1~0.3 秒就变。 */
@@ -3496,49 +4926,44 @@ RUNTIME_JS = r"""
     box.confirmAt = null;
     box.confirmScanAt = 0;
     if (nowMs < box.nextTryAt) return;
-    // 场景遍历比较重，最多每 400ms 找一次面板
+    // 专用定时器按用户设置的间隔驱动；这里再节流一次，主循环 tick 重复调用时不会狂扫场景
+    const scanGap = Math.max(30, Math.min(1000, Number(box.scanMs) || REVIVE_TICK_MS));
     if (nowMs < reviveScanAt) return;
-    reviveScanAt = nowMs + 400;
+    reviveScanAt = nowMs + Math.max(20, scanGap - 10);
 
     let cfg = null;
     let panel = null;
+    let quickDead = 0;
     try {
       cfg = reviveConfig();
-      panel = findDefeatPanel(cfg);
+      // 先便宜地数一下自己队伍倒了几个人（只遍历队伍单位）
+      try { quickDead = deadHeroCount(); } catch (_) { quickDead = 0; }
+      // 自己队伍没人倒地时，不必每 100ms 遍历整个场景找全灭面板：
+      // 有人倒地才查；另外每 800ms 兜底查一次（防止倒地单位暂时读不到）。
+      const panelDue = nowMs >= (box.panelScanAt || 0);
+      if (quickDead > 0 || panelDue) {
+        if (panelDue) box.panelScanAt = nowMs + 800;
+        try { panel = findDefeatPanel(cfg); } catch (_) { panel = null; }
+      }
     } catch (cause) {
       box.reason = '复活未就绪：' + msgOf(cause);
       return;
     }
+    box.deadCount = quickDead;
 
     if (!panel) {
       // 没有全灭面板时：传送/道具/广告这几种也按「有英雄倒地」触发
-      let dead = 0;
-      if (box.mode === 'instant' || box.mode === 'tp' || box.mode === 'item' || box.mode === 'ad') {
-        try {
-          const hcfg = (mapping() && mapping().heroRevive) || {};
-          const ctx = mapContext();
-          ctx.units[ctx.cfg.each](function (_index, unit) {
-            if (!unit) return false;
-            if (typeof unit[hcfg.heroFlag] !== 'function' || unit[hcfg.heroFlag]() !== true) return false;
-            if (typeof unit[hcfg.deadFlag] === 'function' && unit[hcfg.deadFlag]() === true) dead += 1;
-            return false;
-          });
-        } catch (_) { dead = 0; }
-      }
+      const dead = (box.mode === 'instant' || box.mode === 'tp'
+        || box.mode === 'item' || box.mode === 'ad') ? quickDead : 0;
       box.deadCount = dead;
       if (!dead) {
-        if (state.campFly.running) {
-          box.reason = state.campFly.reason;
-          return;
-        }
         if (box.phase === 'waiting') {
           reviveReset();
           box.reason = box.mode === 'instant'
             ? '监控中：英雄倒地就原地立即复活（20 绿币/次，怪不回血）'
             : box.mode === 'tp'
             ? '监控中：英雄倒地就传营地复活，约 0.3 秒回原位（全灭约 11 秒）'
-            : '监控中：英雄倒地或全灭后 ' + (box.delayMs / 1000) + ' 秒自动'
-              + (box.mode === 'campfly' ? '回营地复活并飞回原位' : '复活');
+            : '监控中：英雄倒地或全灭后 ' + (box.delayMs / 1000) + ' 秒自动复活';
         }
         return;
       }
@@ -3556,7 +4981,8 @@ RUNTIME_JS = r"""
       const deadNow = box.deadCount || 0;
       box.reason = (panel ? '检测到全灭' : '检测到 ' + deadNow + ' 个英雄倒地')
         + '，' + (box.delayMs / 1000) + ' 秒后复活…';
-      return;
+      // tp 模式没有等待时间：不 return，同一轮直接开复活，少等一个主循环
+      if (box.pendingAt > nowMs) return;
     }
     if (nowMs < box.pendingAt) return;
 
@@ -3578,7 +5004,7 @@ RUNTIME_JS = r"""
               + (left === null ? '' : '，剩 ' + left) + '）';
             box.reason = box.lastResult + ' · 今日 ' + box.count + ' 次';
             box.returnTo = null;
-            box.nextTryAt = now() + 800;
+            box.nextTryAt = now() + reviveCooldownMs(500);
 
             // 防烧钱：刚复活又秒死，说明队伍打不过，连续 3 次就停 10 秒
             const gap = now() - (box.lastAt || 0);
@@ -3681,7 +5107,7 @@ RUNTIME_JS = r"""
           box.reason = '正在复活…';
           leaveBattle();
           const tMemk = now();
-          while (now() - tMemk < 800) {
+          while (now() - tMemk < memkWaitMs()) {
             await new Promise(r => setTimeout(r, 40));
             let left = 1;
             try { left = deadHeroCount(); } catch (_) { left = 1; }
@@ -3773,7 +5199,7 @@ RUNTIME_JS = r"""
         .then(() => {
           box.busy = false;
           box.phase = '';
-          box.nextTryAt = now() + 3000;
+          box.nextTryAt = now() + reviveCooldownMs(0);
         });
       return;
     }
@@ -3791,56 +5217,14 @@ RUNTIME_JS = r"""
       }
       box.pendingAt = 0;
       box.phase = '';
-      box.nextTryAt = now() + 2000;
+      box.nextTryAt = now() + reviveCooldownMs(0);
       state.map.deathSince = Object.create(null);
-      return;
-    }
-
-    // 参考脚本那套：回营地（营地满血复活）→ 回图 → 飞回原位
-    if (box.mode === 'campfly') {
-      if (state.campFly.running) {
-        box.reason = state.campFly.reason;
-        return;
-      }
-      try {
-        startCampFly('全灭');
-        box.count += 1;
-        box.reason = '已触发回营地复活：' + state.campFly.reason;
-      } catch (cause) {
-        box.reason = '回营地复活失败：' + msgOf(cause);
-        box.nextTryAt = now() + 5000;
-      }
-      box.pendingAt = 0;
-      box.phase = '';
       return;
     }
 
     box.busy = true;
     box.phase = 'acting';
     box.reason = '正在复活…';
-
-    if (box.mode === 'camp') {
-      Promise.resolve()
-        .then(() => reviveByCamp(cfg, panel))
-        .then(info => {
-          box.count += 1;
-          box.lastResult = info.how;
-          box.reason = info.how + '（今日 ' + box.count + ' 次）';
-          box.pendingAt = 0;
-          box.phase = '';
-          // 复活后留 2 秒冷却：面板可能还没关，别连着发第二次
-          box.nextTryAt = now() + 2000;
-          state.map.deathSince = Object.create(null);
-        })
-        .catch(cause => {
-          box.reason = '复活失败：' + msgOf(cause);
-          box.pendingAt = 0;
-          box.phase = '';
-          box.nextTryAt = now() + 5000;
-        })
-        .then(() => { box.busy = false; });
-      return;
-    }
 
     Promise.resolve()
       .then(() => callNativeRevive(cfg, box.mode === 'ad'))
@@ -3862,7 +5246,7 @@ RUNTIME_JS = r"""
           box.reason = '已' + how + '成功（今日 ' + box.count + ' 次）';
           box.pendingAt = 0;
           box.phase = '';
-          box.nextTryAt = now() + 2000;
+          box.nextTryAt = now() + reviveCooldownMs(0);
           state.map.deathSince = Object.create(null);
         } else {
           box.reason = '复活没成功：' + (result.error || (box.mode === 'ad'
@@ -3880,389 +5264,6 @@ RUNTIME_JS = r"""
         box.nextTryAt = now() + 5000;
       })
       .then(() => { box.busy = false; });
-  }
-
-  /* ------------------------------------------------------------------ *
-   * 八、单英雄复活：我方英雄倒地 N 秒后，只把那一个原地拉起来
-   *
-   * 战斗内核（main 包）里的重生系统：
-   *   VKXX.ZRRU.UDWZ().NOYR.LBUD(玩家编号, null, { CTXT: true, UWFS: [英雄配置号] })
-   * 会遍历该玩家队伍里「是英雄 且 已死」的单位，只复活 UWFS 里列出的那些；
-   * CTXT:true 把单位放回死亡时记录的位置，不会拉回出生点。
-   * ------------------------------------------------------------------ */
-
-  const heroReviveBox = { deadSince: Object.create(null) };
-  let heroReviveAt = 0;
-
-  function heroReviveConfig() {
-    const build = mapping();
-    if (!build) {
-      state.missingMapping = true;
-      throw Error('该游戏版本还没有字段映射，需要更新映射表');
-    }
-    const cfg = build.heroRevive;
-    if (!cfg || !cfg.heroFlag || !cfg.deadFlag) {
-      throw Error('该游戏版本还没有单英雄复活映射，需要更新映射表');
-    }
-    return cfg;
-  }
-
-  function heroReviveContext(cfg) {
-    // 只需要实体世界：遍历我方英雄，判断谁倒地
-    const mapCfg = mapConfig();
-    const ctx = mapContext();
-    return { ctx, mapCfg };
-  }
-
-  /* 本地计时复活：把英雄属性里的 SGQP（复活秒数，存储字段 HPJR）改成 N 秒，
-   * 游戏自己的重生系统到点就会把英雄拉起来（原地）。
-   * 注意：这是改客户端战斗模拟里的属性，服务端是否对账需要实测。 */
-  const heroTimerBox = { written: [] };
-  let heroTimerAt = 0;
-
-  function heroTimerApply(cfg, seconds) {
-    const mapCfg = mapConfig();
-    const ctx = mapContext();
-    const core = ctx.core;
-    const world = ctx.holder;
-    const mgr = core[mapCfg.manager]();
-    const team = core[mapCfg.team](world[mapCfg.player]);
-    const members = mgr[mapCfg.members](team) || [];
-    let ok = 0;
-    for (const id of members) {
-      const unit = core[mapCfg.read](id);
-      const attr = unit && mapCfg.unit.attribute ? unit[mapCfg.unit.attribute] : null;
-      if (!attr || !writableNumber(attr, cfg.store)) continue;
-      let entry = null;
-      for (const item of heroTimerBox.written) {
-        if (item.owner === attr && item.key === cfg.store) { entry = item; break; }
-      }
-      if (!entry) {
-        entry = {
-          owner: attr, key: cfg.store, original: attr[cfg.store], last: seconds,
-          own: Object.getOwnPropertyDescriptor(attr, cfg.store),
-        };
-        heroTimerBox.written.push(entry);
-      }
-      if (attr[cfg.store] !== seconds) attr[cfg.store] = seconds;
-      entry.last = seconds;
-      ok += 1;
-    }
-    return ok;
-  }
-
-  function heroTimerRestore() {
-    try { heroTimerBox.written = combatRestore(heroTimerBox.written); } catch (_) { /* ignore */ }
-  }
-
-  function tickHeroRevive() {
-    const box = state.heroRevive;
-    if (box.enabled && box.timer) {
-      if (now() < heroTimerAt) return;
-      heroTimerAt = now() + 1000;
-      let cfg = null;
-      try { cfg = heroReviveConfig(); } catch (cause) { box.reason = '未生效：' + msgOf(cause); return; }
-      let ok = 0;
-      try { ok = heroTimerApply(cfg, box.seconds); } catch (_) { return; }
-      box.heroes = ok;
-      box.reason = ok
-        ? '已生效：英雄倒地后 ' + box.seconds + ' 秒自动复活（本地计时，' + ok + ' 个英雄）'
-        : '当前地图没找到我方英雄';
-      return;
-    }
-    if (!box.enabled) {
-      heroReviveBox.deadSince = Object.create(null);
-      box.heroes = 0;
-      return;
-    }
-    if (box.busy || now() < box.nextTryAt) return;
-    if (now() < heroReviveAt) return;
-    heroReviveAt = now() + 250;
-
-    let ctx = null;
-    let cfg = null;
-    let reviveCfg = null;
-    try {
-      cfg = heroReviveConfig();
-      reviveCfg = reviveConfig();
-      const view = heroReviveContext(cfg);
-      ctx = view.ctx;
-    } catch (cause) {
-      box.reason = '未生效：' + msgOf(cause);
-      return;
-    }
-
-    const nowMs = now();
-    const dead = [];
-    const alive = Object.create(null);
-    ctx.units[ctx.cfg.each](function (_index, unit) {
-      if (!unit) return false;
-      if (typeof unit[cfg.heroFlag] !== 'function' || unit[cfg.heroFlag]() !== true) return false;
-      const index = unit[ctx.cfg.unit.index];
-      const key = String(index === undefined || index === null ? unit[ctx.cfg.unit.entity] : index);
-      if (typeof unit[cfg.deadFlag] !== 'function' || unit[cfg.deadFlag]() !== true) return false;
-      alive[key] = true;
-      if (!heroReviveBox.deadSince[key]) heroReviveBox.deadSince[key] = nowMs;
-      dead.push({ key, since: heroReviveBox.deadSince[key] });
-      return false;
-    });
-    for (const key of Object.keys(heroReviveBox.deadSince)) {
-      if (!alive[key]) delete heroReviveBox.deadSince[key];
-    }
-    box.heroes = dead.length;
-    if (!dead.length) {
-      if (state.campFly.running) {
-        box.reason = state.campFly.reason;
-      } else {
-        box.reason = '监控中：英雄倒地后 ' + box.seconds + ' 秒'
-          + (box.campfly ? '回营地复活并飞回原位' : (box.ad ? '看广告' : '用道具') + '复活');
-      }
-      return;
-    }
-
-    const delayMs = Math.max(0, box.seconds) * 1000;
-    const ready = dead.filter(item => nowMs - item.since >= delayMs);
-    if (!ready.length) {
-      const wait = Math.max(0, delayMs - (nowMs - dead[0].since));
-      box.reason = '检测到 ' + dead.length + ' 个英雄倒地，'
-        + (wait > 0 ? (Math.ceil(wait / 100) / 10) + ' 秒后复活' : '准备复活');
-      return;
-    }
-
-    // 回营地复活 + 飞回原位（参考脚本的做法）
-    if (box.campfly) {
-      if (state.campFly.running) {
-        box.reason = state.campFly.reason;
-        return;
-      }
-      try {
-        startCampFly('英雄倒地');
-        box.count += 1;
-        box.reason = '已触发回营地复活：' + state.campFly.reason;
-      } catch (cause) {
-        box.reason = '回营地复活失败：' + msgOf(cause);
-        box.nextTryAt = now() + 5000;
-      }
-      return;
-    }
-
-    // 用游戏自己的「复活」请求（和全灭面板点复活是同一条，服务端认这个）
-    box.busy = true;
-    box.reason = '正在向服务器申请复活…';
-    const pendingKeys = ready.map(item => item.key);
-    Promise.resolve()
-      .then(() => callNativeRevive(reviveCfg, box.ad))
-      .then(result => {
-        if (!result.ok && !box.ad) {
-          return callNativeRevive(reviveCfg, true).then(ad => {
-            if (ad.ok) ad.viaAd = true;
-            return ad;
-          });
-        }
-        return result;
-      })
-      .then(result => {
-        if (result.ok) {
-          box.count += 1;
-          box.reason = '已复活（倒地 ' + box.seconds + ' 秒，' + (box.ad || result.viaAd ? '广告' : '道具')
-            + '）· 今日 ' + box.count + ' 次';
-          for (const key of pendingKeys) delete heroReviveBox.deadSince[key];
-        } else {
-          box.reason = '服务器没同意复活：' + (result.error || '道具不足或当前不让复活')
-            + '，可以改成「看广告」或等全灭用快速复活';
-          box.nextTryAt = now() + 5000;
-        }
-      })
-      .catch(cause => {
-        box.reason = '复活失败：' + msgOf(cause);
-        box.nextTryAt = now() + 5000;
-      })
-      .then(() => { box.busy = false; });
-  }
-
-  /* ------------------------------------------------------------------ *
-   * 九、回营地复活 + 飞回原位（参考脚本的 gohome → goto → fly）
-   *
-   *   回营地 = 重进当前地图 XIPH(当前地图号)：队伍回到这张图的营地/篝火，
-   *            阵亡英雄在营地复活（服务端认，不需要回主城）；
-   *   飞回：main 包的位置接口 LFFY.DLMM / JTSZ，把队伍坐标写回出发位置。
-   * 整个过程是异步的，用 250ms 一次的 tick 推进；中途可以随时被 stopAll 停掉。
-   * ------------------------------------------------------------------ */
-
-  function campFlyConfig() {
-    const build = mapping();
-    if (!build) {
-      state.missingMapping = true;
-      throw Error('该游戏版本还没有字段映射，需要更新映射表');
-    }
-    const cfg = build.campFly;
-    if (!cfg || !cfg.fly) throw Error('该游戏版本还没有回营地 / 瞬移映射，需要更新映射表');
-    return cfg;
-  }
-
-  function teamSpot(cfg) {
-    const mapCfg = mapConfig();
-    const world = window[mapCfg.holder];
-    if (!world) throw Error('还没进入游戏');
-    const core = world[mapCfg.core];
-    if (!core) throw Error('实体世界还没就绪');
-    const manager = core[mapCfg.manager]();
-    const team = core[mapCfg.team](world[mapCfg.player]);
-    const members = manager[mapCfg.members](team);
-    if (!Array.isArray(members) || !members.length) throw Error('还没找到我方队伍');
-    const unit = core[mapCfg.read](members[0]);
-    if (!unit) throw Error('读不到队长坐标');
-    return {
-      members,
-      x: unit[cfg.fly.x],
-      y: unit[cfg.fly.y],
-      mapId: world[mapCfg.state][mapCfg.mapId],
-    };
-  }
-
-  /** 把整支队伍搬到 (x, y)：LFFY.DLMM 写世界坐标，JTSZ 同步表现层。 */
-  function flyTo(cfg, x, y) {
-    const f = cfg.fly;
-    const system = window.System;
-    const mod = system && typeof system.get === 'function' ? system.get(f.moduleId) : null;
-    const api = mod && mod[f.export];
-    if (!api || typeof api[f.set] !== 'function') {
-      throw Error('游戏瞬移接口还没加载（' + f.export + '）');
-    }
-    const mapCfg = mapConfig();
-    const world = window[mapCfg.holder];
-    const core = world[mapCfg.core];
-    const manager = core[mapCfg.manager]();
-    const team = core[mapCfg.team](world[mapCfg.player]);
-    const members = manager[mapCfg.members](team) || [];
-    if (!members.length) throw Error('还没找到我方队伍');
-    let ok = 0;
-    // 队长站目标点，其余人围一个小圈，避免 10 个人叠在同一个坐标
-    for (let i = 0; i < members.length; i += 1) {
-      const id = members[i];
-      const angle = (Math.PI * 2 * i) / Math.max(1, members.length);
-      const radius = i === 0 ? 0 : 36;
-      const px = x + Math.cos(angle) * radius;
-      const py = y + Math.sin(angle) * radius;
-      try {
-        api[f.set](id, px, py, false);
-        if (typeof api[f.move] === 'function') {
-          api[f.move](id, px, py, 0, f.moveMs || 300, f.moveMode || 1);
-        }
-        ok += 1;
-      } catch (_) { /* 单个失败不影响其它 */ }
-    }
-    if (!ok) throw Error('瞬移没有生效');
-    return ok;
-  }
-
-  /** 开始一轮「回营地复活 + 飞回原位」；已经在跑就返回 false。 */
-  let campFlyCoreRef = null;
-
-  function startCampFly(label) {
-    const cfg = campFlyConfig();
-    const box = state.campFly;
-    if (box.running) return false;
-    const spot = teamSpot(cfg);
-    const mapCfg = mapConfig();
-    const world = window[mapCfg.holder];
-    box.running = true;
-    box.phase = 'reload';
-    box.savedMapId = spot.mapId;
-    box.savedX = spot.x;
-    box.savedY = spot.y;
-    box.startedAt = now();
-    box.phaseAt = now();
-    box.reason = (label || '复活') + '：正在回营地（重进 ' + box.savedMapId + ' 号图）…';
-    campFlyCoreRef = world[mapCfg.core] || null;
-    // 营地复活 = 重进当前地图：队伍会回到地图营地/篝火，阵亡英雄随之复活
-    world[mapCfg.enter](box.savedMapId);
-    return true;
-  }
-
-  function stopCampFly(reason) {
-    const box = state.campFly;
-    box.running = false;
-    box.phase = '';
-    campFlyCoreRef = null;
-    if (reason) box.reason = reason;
-  }
-
-  function tickCampFly() {
-    const box = state.campFly;
-    if (!box.running) return;
-    let cfg = null;
-    let mapCfg = null;
-    let world = null;
-    let core = null;
-    let mapId = null;
-    try {
-      cfg = campFlyConfig();
-      mapCfg = mapConfig();
-      world = window[mapCfg.holder];
-      core = world[mapCfg.core];
-      mapId = world[mapCfg.state][mapCfg.mapId];
-    } catch (_) {
-      return; // 过场/加载中，下一轮再试
-    }
-    const nowMs = now();
-
-    if (box.phase === 'reload') {
-      // 等实体世界换成新对象（XIPH 完成后 VKXX.ZRRU 会换）
-      if (!core || core === campFlyCoreRef) {
-        if (nowMs - box.phaseAt > (cfg.reloadTimeoutMs || 15000)) stopCampFly('回营地超时（地图没重进成功）');
-        return;
-      }
-      let members = null;
-      let dead = 0;
-      try {
-        const mgr = core[mapCfg.manager]();
-        const team = core[mapCfg.team](world[mapCfg.player]);
-        members = mgr[mapCfg.members](team);
-        if (members && members.length) {
-          for (const id of members) {
-            const unit = core[mapCfg.read](id);
-            if (unit && mapCfg.unit.dead && typeof unit[mapCfg.unit.dead] === 'function' && unit[mapCfg.unit.dead]()) {
-              dead += 1;
-            }
-          }
-        }
-      } catch (_) { members = null; }
-      if (!members || !members.length) {
-        if (nowMs - box.phaseAt > (cfg.backTimeoutMs || 20000)) stopCampFly('回营地后队伍没刷出来');
-        return;
-      }
-      // 还有倒地的就先在营地等一会（最多 5 秒）
-      if (dead > 0 && nowMs - box.phaseAt < 5000) return;
-      box.phase = 'fly';
-      box.phaseAt = nowMs;
-      box.reason = '已回营地（英雄复活），准备飞回原位…';
-      return;
-    }
-
-    if (box.phase === 'fly') {
-      if (nowMs - box.phaseAt < (cfg.settleMs || 600)) return;
-      // 写入坐标会让客户端的战斗模拟和服务端对不上（BattleHashDiff），默认不飞。
-      // 只有映射里把 flyBack 显式打开才执行，自己承担被检测的风险。
-      if (cfg.flyBack === true) {
-        try {
-          const n = flyTo(cfg, box.savedX, box.savedY);
-          box.count += 1;
-          box.lastResult = '已回营地复活并飞回原位（' + n + ' 个英雄）';
-          box.reason = box.lastResult + ' · 今日 ' + box.count + ' 次';
-        } catch (cause) {
-          box.reason = '复活成功，但飞回失败：' + msgOf(cause);
-        }
-      } else {
-        box.count += 1;
-        box.lastResult = '已回营地复活（队伍在营地）';
-        box.reason = box.lastResult + ' · 今日 ' + box.count + ' 次（飞回已关闭，避免被检测）';
-      }
-      box.running = false;
-      box.phase = '';
-      campFlyCoreRef = null;
-      return;
-    }
   }
 
   function tick() {
@@ -4283,10 +5284,12 @@ RUNTIME_JS = r"""
     try { tickCombat(); } catch (_) { /* 守护失败不影响其它功能 */ }
     // 快速复活：独立跑，不依赖红包/地图刷新
     try { tickRevive(); } catch (cause) { state.revive.reason = '复活异常：' + msgOf(cause); }
-    // 单英雄复活时间
-    try { tickHeroRevive(); } catch (_) { /* 每秒重试 */ }
-    // 回营地复活 + 飞回原位
-    try { tickCampFly(); } catch (_) { /* 下一轮继续 */ }
+    // 自动宝箱：点宝箱按钮 + 双倍/领取 + 关奖励页
+    try { tickChest(); } catch (cause) { state.chest.reason = '宝箱异常：' + msgOf(cause); }
+    // 解锁迷雾：地图换图后重新隐藏雾层
+    try { tickFog(); } catch (_) { /* ignore */ }
+    // 实验远程攻击：换图/新英雄后重新放大半径
+    try { tickLongRange(); } catch (_) { /* ignore */ }
     // 未登录时给手机登录页补上「微信扫码登录」入口
     try { ensureWechatLogin(); } catch (_) { /* 登录页结构变化时忽略 */ }
   }
@@ -4389,6 +5392,24 @@ RUNTIME_JS = r"""
       message: state.message,
       mob: { enabled: state.mob.enabled, seconds: state.mob.seconds, reason: state.mob.reason },
       boss: { enabled: state.boss.enabled, seconds: state.boss.seconds, reason: state.boss.reason },
+      chest: {
+        enabled: state.chest.enabled,
+        intervalMs: state.chest.intervalMs,
+        busy: state.chest.busy,
+        count: state.chest.count,
+        lastAt: state.chest.lastAt,
+        reason: state.chest.reason,
+      },
+      fog: {
+        enabled: state.fog.enabled,
+        reason: state.fog.reason,
+        hidden: state.fog.hidden ? state.fog.hidden.length : 0,
+      },
+      longRange: {
+        enabled: state.longRange.enabled,
+        reason: state.longRange.reason,
+        saved: state.longRange.saved ? state.longRange.saved.length : 0,
+      },
       redPacket: {
         enabled: red.enabled,
         available: red.available,
@@ -4399,11 +5420,22 @@ RUNTIME_JS = r"""
         failed: red.failed,
         pending: red.pending,
         green: redGreenValue(),
+        greenBalance: red.green || 0,
         greenExact: red.exactGreen || 0,
         greenExactCount: red.exactCount || 0,
         lastAmount: red.lastAmount || 0,
         amountError: red.amountError || '',
         hooked: !!red.hookId,
+        event: !!red.event,
+        eventCount: red.eventCount || 0,
+        newCount: red.newCount || 0,
+        openCount: red.openCount || 0,
+        eventPackets: red.eventPackets || 0,
+        eventClaimable: red.eventClaimable || 0,
+        eventQueued: red.eventQueued || 0,
+        eventClaimed: red.eventClaimed || 0,
+        queue: red.queue ? red.queue.length : 0,
+        slow: !!(red.slowUntil && now() < red.slowUntil),
         retry: red.retry ? Object.keys(red.retry).length : 0,
         lastCode: red.lastCode || 0,
         failReason: red.failReason || '',
@@ -4414,29 +5446,18 @@ RUNTIME_JS = r"""
         enabled: state.revive.enabled,
         mode: state.revive.mode,
         delayMs: state.revive.delayMs,
+        scanMs: state.revive.scanMs || 100,
+        memkMs: Number.isFinite(Number(state.revive.memkMs)) ? Number(state.revive.memkMs) : 800,
+        cooldownMs: Number.isFinite(Number(state.revive.cooldownMs)) ? Number(state.revive.cooldownMs) : 500,
         count: state.revive.count,
         reason: state.revive.reason,
         lastResult: state.revive.lastResult,
         confirmAt: state.revive.confirmAt || null,
       },
-      heroRevive: {
-        enabled: state.heroRevive.enabled,
-        seconds: state.heroRevive.seconds,
-        campfly: state.heroRevive.campfly,
-        heroes: state.heroRevive.heroes,
-        count: state.heroRevive.count,
-        reason: state.heroRevive.reason,
-      },
       blink: {
         busy: state.blink.busy,
         last: state.blink.last,
         reason: state.blink.reason,
-      },
-      campFly: {
-        running: state.campFly.running,
-        phase: state.campFly.phase,
-        reason: state.campFly.reason,
-        count: state.campFly.count,
       },
       combat: {
         damage: {
@@ -4487,6 +5508,7 @@ RUNTIME_JS = r"""
     probe();
     if (feature === 'stopAll') {
       state.red.enabled = false;
+      try { stopRedEvents(); } catch (_) { /* ignore */ }
       state.red.reason = '已关闭';
       mapStop('已关闭');
       for (const name of ['damage', 'shield', 'vision', 'cooldown']) {
@@ -4495,14 +5517,52 @@ RUNTIME_JS = r"""
       state.revive.enabled = false;
       state.revive.reason = '已关闭';
       reviveReset();
-      state.heroRevive.enabled = false;
-      state.heroRevive.heroes = 0;
-      state.heroRevive.reason = '已关闭';
-      heroReviveBox.deadSince = Object.create(null);
-      state.heroRevive.timer = false;
-      heroTimerRestore();
-      try { stopCampFly('已关闭'); } catch (_) { /* ignore */ }
+      resetReviveTimer();
+      state.chest.enabled = false;
+      state.chest.busy = false;
+      state.chest.nextAt = 0;
+      state.chest.reason = '已关闭';
+      chestForceStop();
+      state.fog.enabled = false;
+      try { restoreFogLayers(); } catch (_) { /* ignore */ }
+      state.fog.reason = '已关闭';
+      state.longRange.enabled = false;
+      try { restoreLongRange(); } catch (_) { /* ignore */ }
+      state.longRange.reason = '已关闭';
       return { ok: true, message: '已全部关闭（战斗数值已恢复）' };
+    }
+
+    if (feature === 'longRange') {
+      const enabled = !!value;
+      state.longRange.enabled = enabled;
+      if (enabled) {
+        try {
+          applyLongRange();
+        } catch (cause) {
+          state.longRange.enabled = false;
+          state.longRange.reason = '开启失败：' + msgOf(cause);
+          return { ok: false, message: state.longRange.reason };
+        }
+        return {
+          ok: true,
+          message: '实验远程攻击已尝试开启；如果出现「战斗数据不一致」请立刻关闭',
+        };
+      }
+      restoreLongRange();
+      return { ok: true, message: '远程攻击已关闭' };
+    }
+
+    if (feature === 'fog') {
+      const enabled = !!value;
+      state.fog.enabled = enabled;
+      if (enabled) {
+        hideFogLayers();
+        state.fog.reason = '迷雾已解锁';
+        return { ok: true, message: '已解锁迷雾' };
+      }
+      restoreFogLayers();
+      state.fog.reason = '迷雾已恢复';
+      return { ok: true, message: '已恢复迷雾' };
     }
 
     if (feature === 'redConfig') {
@@ -4516,10 +5576,11 @@ RUNTIME_JS = r"""
     if (feature === 'clearStuck') {
       // 切图标记卡住时，游戏会静默忽略所有传送/回城（标记名按版本来）
       const mapCfg = mapConfig() || {};
-      const cs = mapCfg.clearStuck || {};
+      const buildCfg = mapping() || {};
+      const cs = buildCfg.clearStuck || mapCfg.clearStuck || {};
       const flags = Array.isArray(cs.flags) && cs.flags.length ? cs.flags : ['XXNL', 'FZJB'];
       const loadingHolder = cs.loadingHolder || 'HOFK';
-      const loadingField = mapCfg.loading || 'MAOP';
+      const loadingField = cs.loadingField || mapCfg.loading || 'MAOP';
       let w = null;
       try { w = window[mapCfg.holder]; } catch (_) { w = null; }
       if (!w) return { ok: false, message: '还没进入游戏（找不到世界服务）' };
@@ -4539,6 +5600,19 @@ RUNTIME_JS = r"""
         message: '已清除卡住的切图标记（清除前：' + flags[0] + '=' + (before[flags[0]] ? '卡住' : '正常')
           + '，加载中=' + (before.loading ? '是' : '否') + '）',
       };
+    }
+
+    if (feature === 'teleportNow') {
+      // 立即发一次游戏瞬移请求（不等待落地动画），由调用方自己轮询位置/分段跳。
+      const raw = value && typeof value === 'object' ? value : {};
+      const x = Number(raw.x) || 0;
+      const y = Number(raw.y) || 0;
+      try {
+        teleportNoFx(x, y);
+        return { ok: true, message: '已发送瞬移请求' };
+      } catch (cause) {
+        return { ok: false, message: msgOf(cause) };
+      }
     }
 
     if (feature === 'blinkTo') {
@@ -4572,63 +5646,6 @@ RUNTIME_JS = r"""
       return { ok: true, message: '开始手动复活' };
     }
 
-    if (feature === 'heroRevive') {
-      try {
-      const box = state.heroRevive;
-      const raw = value && typeof value === 'object' ? value : { seconds: value };
-      const seconds = Number(raw.seconds) || 0;
-      if (raw.timer) {
-        throw Error('「本地改复活倒计时」会触发战斗哈希校验（实测弹数据不一致），已停用');
-      }
-      if (!(seconds > 0)) {
-        box.enabled = false;
-        box.heroes = 0;
-        box.reason = '已关闭';
-        box.busy = false;
-        box.timer = false;
-        heroReviveBox.deadSince = Object.create(null);
-        heroTimerRestore();
-        return { ok: true, message: '英雄复活已关闭' };
-      }
-      const cfg = heroReviveConfig();
-      const range = cfg.range || [1, 60];
-      if (seconds < range[0] || seconds > range[1]) {
-        throw Error('复活时间需要在 ' + range[0] + ' - ' + range[1] + ' 秒之间');
-      }
-      // 重复下发同样的设置（页面刚重载后的状态补发）不要清空倒地计时
-      if (box.enabled && Number(box.seconds) === seconds
-        && box.ad === !!raw.ad && box.campfly === !!raw.campfly && box.timer === !!raw.timer) {
-        return { ok: true, message: '英雄复活已在运行（无需重复开启）' };
-      }
-      box.enabled = true;
-      box.seconds = seconds;
-      box.ad = !!raw.ad;
-      box.campfly = !!raw.campfly;
-      box.timer = !!raw.timer;
-      box.heroes = 0;
-      box.busy = false;
-      box.nextTryAt = 0;
-      heroReviveBox.deadSince = Object.create(null);
-      box.reason = box.timer
-        ? '监控中：英雄倒地后 ' + seconds + ' 秒自动复活（本地计时）'
-        : (box.campfly
-          ? '监控中：英雄倒地后 ' + seconds + ' 秒回营地复活并飞回原位'
-          : ('监控中：英雄倒地后 ' + seconds + ' 秒' + (box.ad ? '看广告' : '用道具') + '复活'));
-      return {
-        ok: true,
-        message: box.timer
-          ? '英雄复活已开启：本地计时 ' + seconds + ' 秒自动复活'
-          : (box.campfly
-            ? '英雄复活已开启（回营地复活 + 飞回原位）'
-            : '英雄复活已开启：倒地 ' + seconds + ' 秒后向服务器申请复活'),
-      };
-      } catch (cause) {
-        state.heroRevive.enabled = false;
-        state.heroRevive.reason = '未开启：' + msgOf(cause);
-        return { ok: false, message: msgOf(cause) };
-      }
-    }
-
     if (feature === 'revive') {
       // value = 0 关闭；{ mode: 'item'|'ad'|'camp', delay: 秒 }
       const raw = value && typeof value === 'object' ? value : {};
@@ -4637,15 +5654,29 @@ RUNTIME_JS = r"""
         state.revive.enabled = false;
         state.revive.reason = '已关闭';
         reviveReset();
+        resetReviveTimer();
         return { ok: true, message: '快速复活已关闭' };
       }
       const box = state.revive;
-      const mode = ['instant', 'local', 'item', 'ad', 'camp', 'campfly', 'free', 'tp'].indexOf(raw.mode) >= 0 ? raw.mode : 'item';
+      const mode = ['instant', 'local', 'item', 'ad', 'free', 'tp'].indexOf(raw.mode) >= 0 ? raw.mode : 'item';
       let seconds = Number(raw.delay);
       if (!Number.isFinite(seconds) || seconds < 0) seconds = 0.5;
       seconds = Math.min(10, seconds);
+      let scanMs = Number(raw.scanMs);
+      if (!Number.isFinite(scanMs)) scanMs = Number(box.scanMs) || 100;
+      scanMs = Math.max(30, Math.min(1000, Math.round(scanMs)));
+      let memkMs = Number(raw.memkMs);
+      if (!Number.isFinite(memkMs)) memkMs = Number.isFinite(Number(box.memkMs)) ? Number(box.memkMs) : 800;
+      memkMs = Math.max(0, Math.min(5000, Math.round(memkMs)));
+      let cooldownMs = Number(raw.cooldownMs);
+      if (!Number.isFinite(cooldownMs)) {
+        cooldownMs = Number.isFinite(Number(box.cooldownMs)) ? Number(box.cooldownMs) : 500;
+      }
+      cooldownMs = Math.max(0, Math.min(5000, Math.round(cooldownMs)));
+      const timingOnly = box.enabled && box.mode === mode && box.delayMs === Math.round(seconds * 1000);
       // 同样避免「每次轮询都重发」把正在进行的复活流程重置
-      if (box.enabled && box.mode === mode && box.delayMs === Math.round(seconds * 1000)) {
+      if (timingOnly && box.scanMs === scanMs && box.memkMs === memkMs
+        && box.cooldownMs === cooldownMs) {
         return { ok: true, message: '快速复活已在运行（无需重复开启）' };
       }
       if (mode === 'item' || mode === 'ad') {
@@ -4664,25 +5695,32 @@ RUNTIME_JS = r"""
       box.enabled = true;
       box.mode = mode;
       box.delayMs = Math.round(seconds * 1000);
-      box.pendingAt = 0;
-      box.phase = '';
-      box.nextTryAt = 0;
+      box.scanMs = scanMs;
+      box.memkMs = memkMs;
+      box.cooldownMs = cooldownMs;
+      if (!timingOnly) {
+        box.pendingAt = 0;
+        box.phase = '';
+        box.nextTryAt = 0;
+      }
       box.reason = '监控中：' + (
         mode === 'local' ? '英雄倒地就立刻原地复活'
           : mode === 'instant' ? '英雄倒地就原地立即复活（每次 20 绿币）'
           : '全灭后 ' + seconds + ' 秒自动' + (
         mode === 'tp' ? '传送回营地复活'
           : mode === 'free' ? '免费回营地复活'
-          : mode === 'campfly' ? '回营地复活并飞回原位'
-            : mode === 'camp' ? '放弃回营地复活并返回地图'
-              : (mode === 'ad' ? '看广告复活' : '用道具复活')));
+          : (mode === 'ad' ? '看广告复活' : '用道具复活')));
       const label = mode === 'local' ? '原地秒复活'
         : mode === 'instant' ? '立即复活（原地）'
         : mode === 'tp' ? '传送回营地复活'
         : mode === 'free' ? '免费回营地复活'
-        : mode === 'campfly' ? '回营地复活 + 飞回原位'
-          : mode === 'camp' ? '回营地复活' : (mode === 'ad' ? '广告复活' : '道具复活');
-      return { ok: true, message: '快速复活已开启（' + label + '，延迟 ' + seconds + ' 秒）' };
+        : (mode === 'ad' ? '广告复活' : '道具复活');
+      resetReviveTimer();
+      return {
+        ok: true,
+        message: '快速复活已开启（' + label + '，检测 ' + scanMs + 'ms，MEMK 等待 ' + memkMs
+          + 'ms，冷却 ' + cooldownMs + 'ms）',
+      };
     }
 
     if (feature === 'damage' || feature === 'shield' || feature === 'vision' || feature === 'cooldown') {
@@ -4738,24 +5776,61 @@ RUNTIME_JS = r"""
       return { ok: true, message: label + '死亡后等待已开启：' + seconds + ' 秒后重进当前地图' };
     }
 
+    if (feature === 'chest') {
+      const cfg = value && typeof value === 'object' ? value : { enabled: !!value };
+      const enabled = !!cfg.enabled;
+      if (enabled) {
+        try {
+          chestService();
+        } catch (cause) {
+          state.chest.enabled = false;
+          state.chest.reason = '未开启：' + msgOf(cause);
+          return { ok: false, message: msgOf(cause) };
+        }
+      }
+      state.chest.enabled = enabled;
+      state.chest.intervalMs = Math.max(2000, Math.min(60000, Number(cfg.intervalMs) || state.chest.intervalMs || 8000));
+      state.chest.nextAt = 0;
+      state.chest.busy = false;
+      chestForceStop();
+      state.chest.reason = enabled
+        ? '监控中：自动开宝箱（双倍优先）'
+        : '已关闭';
+      return {
+        ok: true,
+        message: enabled ? '自动宝箱已开启' : '自动宝箱已关闭',
+      };
+    }
+
     if (feature === 'redPacket') {
       if (!state.ready) {
         return { ok: false, message: state.error || '辅助未就绪' };
       }
-      state.red.enabled = !!value;
-      try { installRedHooks(); } catch (_) { /* ignore */ }
-      if (value) {
+      const enabled = !!value;
+      state.red.enabled = enabled;
+      if (enabled) {
+        try { installRedHooks(); } catch (_) { /* ignore */ }
         rollRedDay();
         state.red.greenSeen = greenBalance();
+        // 老版本按余额增量算出来的数可能虚高，开启时用领取记录重算一次今天
+        try { reconcileRedDay(); } catch (_) { /* ignore */ }
+        // 参考工具开启时会补领缓存里的红包；这里异步做，避免卡住开关。
+        setTimeout(() => {
+          if (!state.red.enabled) return;
+          try { scanRedCache(); } catch (_) { /* ignore */ }
+          try { reconcileRedDay(); } catch (_) { /* ignore */ }
+          try { tickRed(true); } catch (_) { /* ignore */ }
+        }, 0);
       } else {
+        try { stopRedEvents(); } catch (_) { /* ignore */ }
         state.red.greenUntil = 0;
       }
-      state.red.reason = value
-        ? '监控中：红包一进聊天立刻领（' + state.red.tickMs + 'ms 轮询兜底）'
-        : '已关闭（今日 ' + state.red.today + ' 个 / ' + redGreenValue() + ' 绿钻）';
+      state.red.reason = enabled
+        ? '监控中'
+        : '已关闭';
       return {
         ok: true,
-        message: value
+        message: enabled
           ? '快速抢红包已开启（今日 ' + state.red.today + ' 个 / ' + redGreenValue() + ' 绿钻）'
           : '快速抢红包已关闭',
       };
@@ -4786,6 +5861,28 @@ RUNTIME_JS = r"""
         methods: Object.getOwnPropertyNames(Object.getPrototypeOf(ctx.redPacket)).slice(0, 24),
       };
       out.hub = !!ctx.hub;
+      out.redBus = {
+        event: !!state.red.event,
+        eventCount: state.red.eventCount || 0,
+        newCount: state.red.newCount || 0,
+        openCount: state.red.openCount || 0,
+        eventPackets: state.red.eventPackets || 0,
+        eventClaimable: state.red.eventClaimable || 0,
+        eventQueued: state.red.eventQueued || 0,
+        eventClaimed: state.red.eventClaimed || 0,
+        queue: state.red.queue ? state.red.queue.length : 0,
+        slow: !!(state.red.slowUntil && now() < state.red.slowUntil),
+        subToken: state.red.subToken ? 'ok' : '',
+        api: state.red.busApi ? {
+          sub: state.red.busApi.sub,
+          unsub: state.red.busApi.unsub,
+          add: state.red.busApi.add,
+          open: state.red.busApi.open,
+          cache: state.red.busApi.cache,
+          limits: state.red.busApi.limits,
+        } : null,
+        limitReason: state.red.limitReason || '',
+      };
       out.packet = {
         wchk: ctx.redPacket.WCHK,
         ba: ctx.redPacket.BAEA,
@@ -4896,22 +5993,6 @@ RUNTIME_JS = r"""
       };
     } catch (cause) {
       out.revive = { error: msgOf(cause) };
-    }
-    try {
-      const cfg = heroReviveConfig();
-      const view = heroReviveContext(cfg);
-      let heroes = 0;
-      let dead = 0;
-      view.ctx.units[view.ctx.cfg.each](function (_index, unit) {
-        if (!unit) return false;
-        if (typeof unit[cfg.heroFlag] !== 'function' || unit[cfg.heroFlag]() !== true) return false;
-        heroes += 1;
-        if (typeof unit[cfg.deadFlag] === 'function' && unit[cfg.deadFlag]() === true) dead += 1;
-        return false;
-      });
-      out.heroRevive = { heroes, dead, reviveMethod: true };
-    } catch (cause) {
-      out.heroRevive = { error: msgOf(cause) };
     }
     return out;
   }
@@ -5151,6 +6232,376 @@ RUNTIME_JS = r"""
 
 
 
+  /** 公会情报：配置（按当前游戏版本的字段名）。 */
+  function guildConfig() {
+    // 运行时刚注入时 state.build 可能还没填，先现场识别一次。
+    state.build = state.build || detectBuild();
+    const map = mapping();
+    return (map && map.guild) || null;
+  }
+
+  /** 依次读取候选字段，函数型 getter 会调用；空值继续下一个。 */
+  function guildValue(obj, names, fallback) {
+    const list = Array.isArray(names) ? names : [names];
+    for (const name of list) {
+      if (!name) continue;
+      let value = null;
+      try { value = obj ? obj[name] : null; } catch (_) { value = null; }
+      if (typeof value === 'function') {
+        try { value = value.call(obj); } catch (_) { value = null; }
+      }
+      if (value !== null && value !== undefined && String(value).trim() !== '') return value;
+    }
+    return fallback;
+  }
+
+  /** 从据点回包里取驻守成员数组。 */
+  function guildMemberList(cfg, raw) {
+    if (!raw || typeof raw !== 'object') return [];
+    const keys = Array.isArray(cfg.member) ? cfg.member : [cfg.member];
+    for (const key of keys) {
+      if (!key) continue;
+      let value = null;
+      try { value = raw[key]; } catch (_) { value = null; }
+      if (typeof value === 'function') {
+        try { value = value.call(raw); } catch (_) { value = null; }
+      }
+      if (Array.isArray(value)) return value;
+    }
+    try {
+      for (const key of Object.keys(raw)) {
+        const value = raw[key];
+        if (Array.isArray(value) && value.length && value[0] && typeof value[0] === 'object') return value;
+      }
+    } catch (_) { /* ignore */ }
+    return [];
+  }
+
+  /** 单条驻守成员：名字、战力、等级、区服。 */
+  function guildParseMember(cfg, member) {
+    const m = member && typeof member === 'object' ? member : {};
+    const player = guildValue(m, [cfg.playerA, cfg.playerB], null) || m;
+    const power = Number(guildValue(m, [cfg.powerB, cfg.powerA], 0));
+    return {
+      id: String(guildValue(player, [cfg.idB, cfg.idA], '')),
+      name: String(guildValue(player, [cfg.nameB, cfg.nameA, cfg.nameC, cfg.nameD], guildValue(m, [cfg.nameE], ''))),
+      power: Number.isFinite(power) && power > 0 ? Math.trunc(power) : 0,
+      level: Number(guildValue(player, [cfg.level], 0)) || 0,
+      server: String(guildValue(player, [cfg.server], '')),
+      teams: Number(guildValue(m, [cfg.teams], 0)) || 0,
+    };
+  }
+
+  /** 取配置里的字段名列表；配置缺失时退回到单个语义字段。 */
+  function guildFieldList(cfg, key, fallback) {
+    const value = cfg ? cfg[key] : null;
+    if (Array.isArray(value)) return value.filter(Boolean);
+    if (value) return [value];
+    const list = Array.isArray(fallback) ? fallback : [fallback];
+    return list.filter(Boolean);
+  }
+
+  /** 从对象里尽量取出玩家 ID（兼容模型字段和原始回包字段）。 */
+  function guildPlayerIdOf(obj, idKeys, playerKeys, guard) {
+    if (!obj || typeof obj !== 'object') return '';
+    const seen = guard || new Set();
+    if (seen.has(obj)) return '';
+    seen.add(obj);
+    for (const key of idKeys) {
+      let value = null;
+      try { value = obj[key]; } catch (_) { value = null; }
+      if (value !== null && value !== undefined) {
+        const text = String(value).trim();
+        if (/^\d{4,20}$/.test(text)) return text;
+      }
+    }
+    for (const key of playerKeys) {
+      let value = null;
+      try { value = obj[key]; } catch (_) { value = null; }
+      if (value && typeof value === 'object') {
+        const id = guildPlayerIdOf(value, idKeys, playerKeys, seen);
+        if (id) return id;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 从公会战状态里收集每个玩家可能存在的真实战力。
+   * 据点回包对未配置防守队的人只给 100 占位值，战场状态里可能带着玩家真实战力。
+   */
+  function guildRealPowers(service, cfg) {
+    const powers = new Map();
+    if (!service || typeof service !== 'object' || !cfg || !cfg.battleState) return powers;
+    const root = service[cfg.battleState] || service;
+    const idKeys = guildFieldList(cfg, 'playerIds', [cfg.idA, cfg.idB]);
+    const playerKeys = guildFieldList(cfg, 'playerModels', [cfg.playerA, cfg.playerB]);
+    const powerKeys = guildFieldList(cfg, 'powerFields', [cfg.powerA, cfg.powerB, cfg.teamPower]);
+    if (!idKeys.length || !powerKeys.length) return powers;
+    const stack = [{ value: root, depth: 0 }];
+    const seen = new Set();
+    let guard = 0;
+    while (stack.length && guard < 120000) {
+      guard += 1;
+      const entry = stack.pop();
+      const obj = entry.value;
+      const depth = entry.depth || 0;
+      if (!obj || typeof obj !== 'object' || seen.has(obj)) continue;
+      seen.add(obj);
+      if (obj instanceof Map || obj instanceof Set) {
+        try {
+          obj.forEach(value => {
+            if (value && typeof value === 'object') stack.push({ value: value, depth: depth + 1 });
+          });
+        } catch (_) { /* ignore */ }
+        continue;
+      }
+      let power = 0;
+      for (const key of powerKeys) {
+        let value = null;
+        try { value = obj[key]; } catch (_) { value = null; }
+        const number = Number(value);
+        if (Number.isFinite(number) && number > power) power = number;
+      }
+      if (power > 300) {
+        const id = guildPlayerIdOf(obj, idKeys, playerKeys);
+        if (id && power > (powers.get(id) || 0)) powers.set(id, Math.trunc(power));
+      }
+      if (depth >= 8) continue;
+      let keys = [];
+      try { keys = Object.getOwnPropertyNames(obj); } catch (_) { continue; }
+      for (const key of keys) {
+        if (key === 'constructor') continue;
+        let value = null;
+        try { value = obj[key]; } catch (_) { continue; }
+        if (value && typeof value === 'object') stack.push({ value: value, depth: depth + 1 });
+      }
+    }
+    return powers;
+  }
+
+  function guildParseStronghold(cfg, camp, id, raw, realPowers) {
+    const members = guildMemberList(cfg, raw).map(item => guildParseMember(cfg, item))
+      .filter(item => item.id || item.name);
+    if (camp === 2 && realPowers && realPowers.size) {
+      for (const member of members) {
+        const real = member.id ? realPowers.get(member.id) : 0;
+        // 只在据点给的是 100/200/300 占位值时才替换，避免改掉已配置队伍的战力。
+        if (real && member.power <= 300 && real > member.power) {
+          member.power = Math.trunc(real);
+          member.realPower = Math.trunc(real);
+        }
+      }
+    }
+    const total = members.reduce((sum, item) => sum + (item.power || 0), 0);
+    return { camp: camp, id: id, count: members.length, totalPower: total, members: members, error: '' };
+  }
+
+  /** 在所有模块里找共享服务容器，再取公会战服务。 */
+  function guildFindService(cfg) {
+    const bagName = cfg.bag;
+    const serviceName = cfg.service;
+    let pairs = [];
+    try { pairs = [...System.entries()]; } catch (_) { pairs = []; }
+    for (const pair of pairs) {
+      const exports = pair[1];
+      if (!exports) continue;
+      const bags = [
+        exports,
+        exports[bagName],
+        exports.IZBA,
+        exports.IZBA && exports.IZBA[bagName],
+      ];
+      for (const bag of bags) {
+        if (!bag || typeof bag !== 'object') continue;
+        let service = null;
+        try { service = bag[serviceName]; } catch (_) { service = null; }
+        if (service && typeof service === 'object') return service;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 开始查询公会据点。camp：0=我方+敌方，1=我方，2=敌方；每方 1~13 号据点。
+   * 查询是异步的，用 guildIntelState() 轮询进度和结果。
+   */
+  function guildIntelStart(camp) {
+    const cfg = guildConfig();
+    if (!cfg || !cfg.query) return { ok: false, error: '当前游戏版本没有公会情报映射' };
+    const current = state.guildIntel;
+    if (current && current.running) return { ok: true, running: true, total: current.total, done: current.done };
+    const service = guildFindService(cfg);
+    if (!service || typeof service[cfg.query] !== 'function') {
+      return { ok: false, error: '公会战服务还没加载，请先在游戏里打开一次公会/公会战界面' };
+    }
+    const realPowers = guildRealPowers(service, cfg);
+    const camps = camp === 1 || camp === 2 ? [camp] : [1, 2];
+    const job = {
+      running: true, rows: [], error: '', done: 0, total: camps.length * 13,
+      camp: camp || 0, startedAt: now(), finishedAt: 0,
+    };
+    state.guildIntel = job;
+    let campIndex = 0;
+    let stronghold = 1;
+    const step = function () {
+      if (campIndex >= camps.length) {
+        job.running = false;
+        job.finishedAt = now();
+        return;
+      }
+      const campId = camps[campIndex];
+      const strongholdId = stronghold;
+      let pending;
+      try {
+        pending = service[cfg.query](campId, strongholdId);
+      } catch (cause) {
+        job.rows.push({
+          camp: campId, id: strongholdId, count: 0, totalPower: 0, members: [],
+          error: msgOf(cause),
+        });
+        advance();
+        return;
+      }
+      Promise.resolve(pending).then(function (raw) {
+        try {
+          job.rows.push(guildParseStronghold(cfg, campId, strongholdId, raw, realPowers));
+        } catch (cause) {
+          job.rows.push({
+            camp: campId, id: strongholdId, count: 0, totalPower: 0, members: [],
+            error: msgOf(cause),
+          });
+        }
+        advance();
+      }, function (cause) {
+        job.rows.push({
+          camp: campId, id: strongholdId, count: 0, totalPower: 0, members: [],
+          error: msgOf(cause),
+        });
+        advance();
+      });
+      function advance() {
+        job.done += 1;
+        stronghold += 1;
+        if (stronghold > 13) {
+          stronghold = 1;
+          campIndex += 1;
+        }
+        setTimeout(step, 120);
+      }
+    };
+    setTimeout(step, 30);
+    return { ok: true, total: job.total };
+  }
+
+  function guildIntelState() {
+    const job = state.guildIntel || { running: false, rows: [], error: '', done: 0, total: 0 };
+    return {
+      running: !!job.running,
+      rows: job.rows || [],
+      error: job.error || '',
+      done: job.done || 0,
+      total: job.total || 0,
+      camp: job.camp || 0,
+      startedAt: job.startedAt || 0,
+      finishedAt: job.finishedAt || 0,
+    };
+  }
+
+  /** 读取一个据点里每个成员的三个队战力（KBJA 成员详情，逐个查）。 */
+  function guildTeamsStart(camp, stronghold) {
+    const cfg = guildConfig();
+    if (!cfg || !cfg.memberDetail) {
+      return { ok: false, error: '当前游戏版本没有成员详情映射' };
+    }
+    const intel = state.guildIntel || {};
+    const rows = intel.rows || [];
+    const campId = Number(camp) || 0;
+    const spotId = Number(stronghold) || 0;
+    const row = rows.find(function (item) {
+      return Number(item.camp) === campId && Number(item.id) === spotId;
+    });
+    if (!row) return { ok: false, error: '请先查询这个据点' };
+    const members = (row.members || []).filter(function (item) { return item && item.id; });
+    if (!members.length) return { ok: false, error: '这个据点没有成员' };
+    const service = guildFindService(cfg);
+    if (!service || typeof service[cfg.memberDetail] !== 'function') {
+      return { ok: false, error: '公会战服务还没加载，请先打开一次公会战界面' };
+    }
+    state.guildTeams = state.guildTeams || { job: null };
+    const running = state.guildTeams.job;
+    if (running && running.running) {
+      if (running.camp === campId && running.id === spotId) {
+        return { ok: true, running: true, total: running.total, done: running.done };
+      }
+      return { ok: false, error: '正在读取其他据点的队伍，请稍等' };
+    }
+
+    const job = {
+      running: true, camp: campId, id: spotId, done: 0, total: members.length,
+      teams: {}, error: '', startedAt: now(),
+    };
+    state.guildTeams.job = job;
+    let index = 0;
+    const step = function () {
+      if (index >= members.length) {
+        job.running = false;
+        return;
+      }
+      const member = members[index];
+      index += 1;
+      let pending;
+      try {
+        pending = service[cfg.memberDetail](campId, spotId, member.id, true);
+      } catch (cause) {
+        job.error = msgOf(cause);
+        advance();
+        return;
+      }
+      Promise.resolve(pending).then(function (detail) {
+        try {
+          const list = detail && detail[cfg.teamList];
+          if (Array.isArray(list)) {
+            const teams = list.map(function (team, i) {
+              const slot = Number(team[cfg.teamSlot]) || (i + 1);
+              const power = Number(team[cfg.teamPower]);
+              return {
+                slot: slot,
+                power: Number.isFinite(power) && power > 0 ? Math.trunc(power) : 0,
+              };
+            }).sort(function (a, b) { return a.slot - b.slot; });
+            job.teams[member.id] = teams;
+          }
+        } catch (_) { /* 单个成员失败不影响其他成员 */ }
+        advance();
+      }, function (cause) {
+        job.error = msgOf(cause);
+        advance();
+      });
+      function advance() {
+        job.done += 1;
+        setTimeout(step, 80);
+      }
+    };
+    setTimeout(step, 30);
+    return { ok: true, total: job.total };
+  }
+
+  function guildTeamsState() {
+    const box = state.guildTeams || {};
+    const job = box.job || null;
+    if (!job) return { running: false, camp: 0, id: 0, done: 0, total: 0, teams: {}, error: '' };
+    return {
+      running: !!job.running,
+      camp: job.camp || 0,
+      id: job.id || 0,
+      done: job.done || 0,
+      total: job.total || 0,
+      teams: job.teams || {},
+      error: job.error || '',
+    };
+  }
+
   window.__zzAssist = {
     version: VERSION,
     __stamp: STAMP,
@@ -5161,6 +6612,10 @@ RUNTIME_JS = r"""
     restoreAllMonsters,
     muteState,
     restoreCombatData,
+    guildIntelStart,
+    guildIntelState,
+    guildTeamsStart,
+    guildTeamsState,
     stopAll: stopAllFeatures,
     reloadMapNow,
     pickCoord,
@@ -5196,9 +6651,12 @@ RUNTIME_JS = r"""
   }, TICK_MS);
   // 红包专用定时器：间隔可在界面上改，默认 20ms；开启时才有开销
   resetRedTimer();
+  // 复活专用定时器：开启复活后才真正跑，100ms 一次
+  resetReviveTimer();
   // 留给下一次注入：新运行时先 clearInterval 掉旧定时器，不然两套一起跑
   window.__zzAssist.__timer = state.timer;
   window.__zzAssist.__redTimer = state.redTimer;
+  window.__zzAssist.__reviveTimer = state.reviveTimer;
 })();
 """
 

@@ -369,52 +369,9 @@
           "apply": "HVLS",
           "currencyId": 88,
           "price": 20
-        }
-      },
-      "_heroReviveComment": [
-        "单英雄复活：我方英雄倒地后等 N 秒，向服务器申请复活（服务端认这条）。",
-        "  实测客户端重生系统 NOYR.LBUD(...) 只改本地，服务端会把人重新判死，所以不用它；",
-        "  改用全灭面板「复活」按钮的同一个请求：yx_fuwu=APRU 的 RZFJ(是否广告, 回调)，",
-        "    内部发 PLSF{DIKP: 是否广告} 给服务端，成功回 WSFD 并应用。",
-        "  也就是说：不用等全灭面板出现，只要检测到有英雄倒地、到点就发同一条复活请求。",
-        "  面板只是 UI 门槛；服务端是否允许单独复活要实测（不行就退回全灭复活/回城）。",
-        "  heroFlag=SLKU(是否英雄)、deadFlag=AINJ(是否死亡) 用来挑出倒地的英雄。"
-      ],
-      "heroRevive": {
-        "heroFlag": "SLKU",
-        "deadFlag": "AINJ",
-        "defaultSeconds": 1,
-        "range": [
-          1,
-          60
-        ],
-        "store": "HPJR",
-        "getter": "SGQP"
-      },
-      "_campFlyComment": [
-        "回营地复活：XIPH(当前地图号) 原地重进这张图，队伍回到营地/篝火，阵亡英雄在营地复活。",
-        "  这条是服务端认可的地图重进，安全；实测约 2 秒。",
-        "飞回原位（LFFY.DLMM/JTSZ）会直接改客户端战斗模拟里的坐标，和服务端对不上：",
-        "  实测触发 [BattleHashDiff] / hash_mismatch，游戏弹「战斗数据与服务器不一致」。",
-        "  所以 flyBack 默认 false —— 复活后队伍留在营地，需要自己走/用游戏传送回刷怪点。",
-        "  如果确认要冒险，把 flyBack 改成 true 才会执行飞回。"
-      ],
-      "campFly": {
-        "homeTimeoutMs": 12000,
-        "backTimeoutMs": 20000,
-        "settleMs": 600,
-        "fly": {
-          "moduleId": "chunks:///_virtual/LFFY.ts",
-          "export": "LFFY",
-          "set": "DLMM",
-          "move": "JTSZ",
-          "moveMode": 1,
-          "moveMs": 300,
-          "x": "ADUX",
-          "y": "WUZI"
         },
-        "reloadTimeoutMs": 15000,
-        "flyBack": false
+        "heroFlag": "SLKU",
+        "deadFlag": "AINJ"
       },
       "_collectComment": [
         "采集事件（2026-11-19 实测）：core[cj_shitiBiaoxianDuilie]() [cj_shitiBiaoxianFenfa] 是表现事件分发器。",
@@ -862,52 +819,9 @@
           "apply": "XSUS",
           "currencyId": 88,
           "price": 20
-        }
-      },
-      "_heroReviveComment": [
-        "单英雄复活：我方英雄倒地后等 N 秒，向服务器申请复活（服务端认这条）。",
-        "  实测客户端重生系统 NOYR.LBUD(...) 只改本地，服务端会把人重新判死，所以不用它；",
-        "  改用全灭面板「复活」按钮的同一个请求：yx_fuwu=APRU 的 RZFJ(是否广告, 回调)，",
-        "    内部发 PLSF{DIKP: 是否广告} 给服务端，成功回 WSFD 并应用。",
-        "  也就是说：不用等全灭面板出现，只要检测到有英雄倒地、到点就发同一条复活请求。",
-        "  面板只是 UI 门槛；服务端是否允许单独复活要实测（不行就退回全灭复活/回城）。",
-        "  heroFlag=SLKU(是否英雄)、deadFlag=AINJ(是否死亡) 用来挑出倒地的英雄。"
-      ],
-      "heroRevive": {
-        "heroFlag": "GYQR",
-        "deadFlag": "KHGB",
-        "defaultSeconds": 1,
-        "range": [
-          1,
-          60
-        ],
-        "store": "DNMR",
-        "getter": "XTPB"
-      },
-      "_campFlyComment": [
-        "回营地复活：XIPH(当前地图号) 原地重进这张图，队伍回到营地/篝火，阵亡英雄在营地复活。",
-        "  这条是服务端认可的地图重进，安全；实测约 2 秒。",
-        "飞回原位（LFFY.DLMM/JTSZ）会直接改客户端战斗模拟里的坐标，和服务端对不上：",
-        "  实测触发 [BattleHashDiff] / hash_mismatch，游戏弹「战斗数据与服务器不一致」。",
-        "  所以 flyBack 默认 false —— 复活后队伍留在营地，需要自己走/用游戏传送回刷怪点。",
-        "  如果确认要冒险，把 flyBack 改成 true 才会执行飞回。"
-      ],
-      "campFly": {
-        "homeTimeoutMs": 12000,
-        "backTimeoutMs": 20000,
-        "settleMs": 600,
-        "fly": {
-          "moduleId": "chunks:///_virtual/LFFY.ts",
-          "export": "LFFY",
-          "set": "YKMF",
-          "move": "JTSZ",
-          "moveMode": 1,
-          "moveMs": 300,
-          "x": "ADUX",
-          "y": "WUZI"
         },
-        "reloadTimeoutMs": 15000,
-        "flyBack": false
+        "heroFlag": "GYQR",
+        "deadFlag": "KHGB"
       },
       "_collectComment": [
         "采集事件（4758a 实测）：core[cj_shitiBiaoxianDuilie]() [cj_shitiBiaoxianFenfa] 是表现事件分发器。",
@@ -1069,6 +983,46 @@
     },
     "00879": {
       "note": "2026-12-01 mainScripts/index.00879.js（由 4758a 对照自动生成）",
+      "chest": {
+        "registryModule": "chunks:///_virtual/LTID.ts",
+        "registry": "LTID",
+        "service": "AUYX",
+        "open": "OUSX",
+        "interact": "NYJR",
+        "has": "NNMU",
+        "opened": "JTFU",
+        "store": "CCXU",
+        "storeName": "SSUP",
+        "pointsMap": "MVLO",
+        "pointsAt": "ANAB",
+        "pointPrefix": "chest",
+        "surprisePrefix": "SurpriseChest",
+        "surpriseRadius": 320,
+        "move": "XJSY",
+        "walkRange": 0,
+        "openRadius": 20,
+        "guide": "FYVD",
+        "points": "FJHK",
+        "tiled": "JRQV",
+        "tiledMap": "BIAY",
+        "toWorld": "HAXV",
+        "radius": 320,
+        "locHolder": "LXVH",
+        "locId": "VGHO",
+        "intervalMs": 8000,
+        "functionChest": {
+          "buttonView": "MapButtonView",
+          "buttonPrefix": "BuildingButton",
+          "buttonComponent": "PMKC",
+          "functionId": 4004001,
+          "preview": "FunctionChestPreviewView",
+          "claimMethod": "QJRN",
+          "intervalMs": 1200,
+          "doubleMethod": "QVRI",
+          "doubleButton": "QXRJ",
+          "claimTimeoutMs": 20000
+        }
+      },
       "redPacket": {
         "service": "FEPF",
         "status": "IQUK",
@@ -1086,10 +1040,10 @@
           "claimInfo": "SXVW",
           "claimList": "GDGD",
           "claimAmount": "OQCD",
-          "claimSelf": "PISQ",
           "claimPlayer": "XCMW",
           "selfId": "XCMW"
         },
+        "selfRow": "NIRS",
         "send": "HSFF",
         "register": "CCMV",
         "onDetail": "PTNP",
@@ -1448,6 +1402,19 @@
           "damage": 2,
           "cooldown": 3,
           "vision": -1
+        },
+        "longRange": {
+          "config": "AKDU",
+          "fields": [
+            "FXXX",
+            "YTDR",
+            "FMXZ",
+            "OSXA",
+            "KAFH",
+            "UHHL"
+          ],
+          "value": 5000,
+          "note": "实验：把英雄攻击/视野半径临时放大；服务端可能校验距离和战斗数据"
         }
       },
       "_reviveComment": [
@@ -1486,52 +1453,9 @@
           "apply": "TQCM",
           "currencyId": 88,
           "price": 20
-        }
-      },
-      "_heroReviveComment": [
-        "单英雄复活：我方英雄倒地后等 N 秒，向服务器申请复活（服务端认这条）。",
-        "  实测客户端重生系统 NOYR.LBUD(...) 只改本地，服务端会把人重新判死，所以不用它；",
-        "  改用全灭面板「复活」按钮的同一个请求：yx_fuwu=APRU 的 RZFJ(是否广告, 回调)，",
-        "    内部发 PLSF{DIKP: 是否广告} 给服务端，成功回 WSFD 并应用。",
-        "  也就是说：不用等全灭面板出现，只要检测到有英雄倒地、到点就发同一条复活请求。",
-        "  面板只是 UI 门槛；服务端是否允许单独复活要实测（不行就退回全灭复活/回城）。",
-        "  heroFlag=SLKU(是否英雄)、deadFlag=AINJ(是否死亡) 用来挑出倒地的英雄。"
-      ],
-      "heroRevive": {
-        "heroFlag": "JOJN",
-        "deadFlag": "KKIF",
-        "defaultSeconds": 1,
-        "range": [
-          1,
-          60
-        ],
-        "store": "GBJN",
-        "getter": "JQRZ"
-      },
-      "_campFlyComment": [
-        "回营地复活：XIPH(当前地图号) 原地重进这张图，队伍回到营地/篝火，阵亡英雄在营地复活。",
-        "  这条是服务端认可的地图重进，安全；实测约 2 秒。",
-        "飞回原位（LFFY.DLMM/JTSZ）会直接改客户端战斗模拟里的坐标，和服务端对不上：",
-        "  实测触发 [BattleHashDiff] / hash_mismatch，游戏弹「战斗数据与服务器不一致」。",
-        "  所以 flyBack 默认 false —— 复活后队伍留在营地，需要自己走/用游戏传送回刷怪点。",
-        "  如果确认要冒险，把 flyBack 改成 true 才会执行飞回。"
-      ],
-      "campFly": {
-        "homeTimeoutMs": 12000,
-        "backTimeoutMs": 20000,
-        "settleMs": 600,
-        "fly": {
-          "moduleId": "chunks:///_virtual/LFFY.ts",
-          "export": "RKSU",
-          "set": "NVHB",
-          "move": "JTSZ",
-          "moveMode": 1,
-          "moveMs": 300,
-          "x": "ADUX",
-          "y": "WUZI"
         },
-        "reloadTimeoutMs": 15000,
-        "flyBack": false
+        "heroFlag": "JOJN",
+        "deadFlag": "KKIF"
       },
       "_collectComment": [
         "采集事件（4758a 实测）：core[cj_shitiBiaoxianDuilie]() [cj_shitiBiaoxianFenfa] 是表现事件分发器。",
@@ -1578,6 +1502,40 @@
           "BSAD"
         ],
         "standOffset": 30
+      },
+      "guild": {
+        "bag": "ZBHL",
+        "service": "GWZR",
+        "query": "HZTB",
+        "model": "NKGL",
+        "member": [
+          "ODDY",
+          "EHMW"
+        ],
+        "playerA": "PFZR",
+        "playerB": "CVOQ",
+        "idA": "XCMW",
+        "idB": "PFFG",
+        "nameA": "WOXV",
+        "nameB": "XBXH",
+        "nameC": "HNWW",
+        "nameD": "TKJP",
+        "nameE": "NUTR",
+        "powerA": "MSZG",
+        "powerB": "YFPG",
+        "level": "NUSK",
+        "server": "TBLG",
+        "teams": "VTPI",
+        "memberDetail": "YXTC",
+        "teamList": "KATV",
+        "teamSlot": "KIJC",
+        "teamPower": "YSFU",
+        "camp": "JBND",
+        "stronghold": "DORE",
+        "battleState": "CCXU",
+        "playerIds": ["XCMW", "PFFG", "SEOX", "WJEB"],
+        "playerModels": ["PFZR", "CVOQ", "QXHE", "GQXR", "VHMZ"],
+        "powerFields": ["MSZG", "YFPG", "YSFU", "TZTE"]
       },
       "buildPlank": {
         "note": "秘境探宝（BuildPlank）小游戏：按力度条 UCLH 的落点 VXKA 选择力度，直接调用 HFSI 起跳",

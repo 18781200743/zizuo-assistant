@@ -35,7 +35,9 @@
     click: function (x, y) {
       var t = find(x, y);
       fire(t, 'pointerdown', x, y, 1); fire(t, 'mousedown', x, y, 1);
+      fire(t, 'touchstart', x, y, 1);
       fire(t, 'pointerup', x, y, 0); fire(t, 'mouseup', x, y, 0);
+      fire(t, 'touchend', x, y, 0);
       fire(t, 'click', x, y, 0);
       return 'ok';
     },
@@ -54,16 +56,19 @@
     down: function (x, y) {
       el = find(x, y);
       fire(el, 'pointerdown', x, y, 1); fire(el, 'mousedown', x, y, 1);
+      fire(el, 'touchstart', x, y, 1);
       return 'ok';
     },
     move: function (x, y) {
       var t = el || find(x, y);
       fire(t, 'pointermove', x, y, 1); fire(t, 'mousemove', x, y, 1);
+      fire(t, 'touchmove', x, y, 1);
       return 'ok';
     },
     up: function (x, y) {
       var t = el || find(x, y);
       fire(t, 'pointerup', x, y, 0); fire(t, 'mouseup', x, y, 0);
+      fire(t, 'touchend', x, y, 0);
       el = null;
       return 'ok';
     },
@@ -73,13 +78,59 @@
 })()
 }catch(e){}})();
 
+// 直接驱动游戏自带的摇杆组件（不依赖游戏认不认合成鼠标/触摸事件）
 (function () {
-  if (window.__zzRun && window.__zzRun.v === 2) return;
+  if (window.__zzJoy && window.__zzJoy.v === 1) return;
+  var findJoy = function () {
+    try {
+      var cc = window.cc;
+      var scene = cc && cc.director && cc.director.getScene();
+      if (!scene) return null;
+      var op = null;
+      (function w(n) {
+        if (String(n.name) === 'OperationView') op = n;
+        var kids = n.children || [];
+        for (var i = 0; i < kids.length; i++) w(kids[i]);
+      })(scene);
+      if (!op) return null;
+      var cs = op._components || [];
+      for (var i = 0; i < cs.length; i++) {
+        try {
+          var p = Object.getOwnPropertyNames(Object.getPrototypeOf(cs[i]) || {});
+          if (p.indexOf('KWOL') >= 0 && p.indexOf('RDXM') >= 0) return cs[i];
+        } catch (e) { /* next */ }
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  };
+  window.__zzJoy = {
+    v: 1,
+    move: function (vx, vy) {
+      var joy = findJoy();
+      if (!joy) return 'ERR no joystick';
+      try {
+        joy.PAYU = true;
+        joy.KRHH = true;
+        joy.KWOL(new window.cc.Vec2(vx, vy));
+        return 'ok';
+      } catch (e) { return 'ERR ' + ((e && e.message) || e); }
+    },
+    stop: function () {
+      var joy = findJoy();
+      if (joy) { try { joy.RDXM(null); } catch (e) { /* ignore */ } }
+      try { if (window.LNRV && typeof window.LNRV.XJSY === 'function') window.LNRV.XJSY(0); } catch (e) { /* ignore */ }
+      return 'ok';
+    }
+  };
+})();
+
+(function () {
+  if (window.__zzRun && window.__zzRun.v === 4) return;
   var ANGLES = {
     "上": 0, "右上": 45, "右": 90, "右下": 135,
     "下": 180, "左下": 225, "左": 270, "左上": 315
   };
-  var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null };
+  var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null, recordCoords: false, recordedCoords: [], result: "" };
   var COLLECT_KEYWORDS = {
     "木材": ["木材", "木头", "木"],
     "矿石": ["蓝矿石", "红矿石", "矿石", "矿"],
@@ -183,6 +234,10 @@
   function cmdWait(args) {
     var secs = num(args, 0, "等待秒数");
     if (secs < 0) throw new Error("等待秒数必须是大于或等于 0 的数字");
+    if (state.recordCoords) {
+      var p = playerPos();
+      if (p) state.recordedCoords.push({ x: p.x, y: p.y, keyword: "活动" });
+    }
     return sleep(secs * 1000);
   }
 
@@ -225,6 +280,10 @@
     var secs = args.length > 1 ? num(args, 1, "移动秒数") : 1.0;
     if (secs < 0.1) throw new Error("移动拖动时间必须是大于或等于 0.1 秒的数字");
     var rad = a * Math.PI / 180;
+    // 摇杆向量用 Cocos 的 y 向上：上=0 -> (0,1)，右=90 -> (1,0)
+    var vx = Math.sin(rad);
+    var vy = Math.cos(rad);
+    // 旧版合成事件用 DOM 坐标（y 向下）
     var dx = Math.sin(rad), dy = -Math.cos(rad);
     var cfg = window.__zzRun.MOVE || {};
     var cx = cfg.cx === undefined ? 50 : cfg.cx;
@@ -234,18 +293,34 @@
       "var rr=Math.min(s.w,s.h)*" + r + "/100;window.__zzCmd.down(cx+rr*" + dx + ",cy+rr*" + dy + ");return 'ok'}catch(e){return 'ERR '+e.message}})()";
     var move = "(function(){try{var s=window.__zzCmd.size();var cx=s.w*" + cx + "/100,cy=s.h*" + cy + "/100;" +
       "var rr=Math.min(s.w,s.h)*" + r + "/100;window.__zzCmd.move(cx+rr*" + dx + ",cy+rr*" + dy + ");return 'ok'}catch(e){return 'ERR '+e.message}})()";
-    var res = evalJs(down);
-    if (String(res).indexOf("ERR") === 0) throw new Error(String(res));
+
+    // 优先直接驱动游戏摇杆组件；不行再退回旧的合成鼠标/触摸拖拽
+    var first = evalJs("(function(){try{return window.__zzJoy?window.__zzJoy.move(" + vx + "," + vy + "):'ERR no joy'}catch(e){return 'ERR '+((e&&e.message)||e)}})()");
+    var useJoy = !(first && String(first).indexOf("ERR") === 0);
+    if (!useJoy) {
+      var res = evalJs(down);
+      if (String(res).indexOf("ERR") === 0) throw new Error(String(res));
+    }
     var t0 = Date.now();
     return new Promise(function (resolve, reject) {
       (function tick() {
-        if (state.stop) return reject(new Error("STOP"));
+        if (state.stop) {
+          if (useJoy) evalJs("(function(){try{window.__zzJoy&&window.__zzJoy.stop()}catch(e){}})()");
+          else evalJs("(function(){try{window.__zzCmd.up()}catch(e){}})()");
+          return reject(new Error("STOP"));
+        }
         if (Date.now() - t0 >= secs * 1000) {
-          evalJs("(function(){try{window.__zzCmd.up()}catch(e){}})()");
+          if (useJoy) evalJs("(function(){try{window.__zzJoy&&window.__zzJoy.stop()}catch(e){}})()");
+          else evalJs("(function(){try{window.__zzCmd.up()}catch(e){}})()");
           return resolve();
         }
-        evalJs(move);
-        setTimeout(tick, 80);
+        if (useJoy) {
+          // 持续重新按住，避免被自动战斗或其它输入覆盖
+          evalJs("(function(){try{window.__zzJoy&&window.__zzJoy.move(" + vx + "," + vy + ")}catch(e){}})()");
+        } else {
+          evalJs(move);
+        }
+        setTimeout(tick, useJoy ? 150 : 80);
       })();
     });
   }
@@ -590,9 +665,170 @@
     });
   }
 
+  function playerPos() {
+    var raw = evalJs("(function(){try{var m=window.__zzRun.MAPPING||{builds:{}};var builds=m.builds||{};var cur=m.current||Object.keys(builds)[0]||'';var b=builds[cur]||{};var mc=b.map||{};var w=window[mc.holder||'LNRV'];var v=w&&w[mc.scene||'WCPY'];var p=v&&v.ZSQK&&v.ZSQK.QFJJ();if(!p)return '';return JSON.stringify({x:Number(p.x),y:Number(p.y)})}catch(e){return ''}})()");
+    try { return JSON.parse(raw); } catch (e) { return null; }
+  }
+
+  function assistSnapshot() {
+    var raw = evalJs("(function(){try{var a=window.__zzAssist;return a&&a.snapshot?JSON.stringify(a.snapshot()):''}catch(e){return ''}})()");
+    try { return JSON.parse(raw); } catch (e) { return null; }
+  }
+
+  function distTo(pos, x, y) {
+    if (!pos) return Infinity;
+    var dx = Number(pos.x) - Number(x);
+    var dy = Number(pos.y) - Number(y);
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  async function gotoCoord(x, y) {
+    var deadline = Date.now() + 12000;
+    var stalled = 0;
+    var last = null;
+    while (Date.now() < deadline) {
+      if (state.stop) throw new Error("STOP");
+      var raw = evalJs(
+        "(function(){try{var a=window.__zzAssist;if(a&&a.set&&typeof a.set==='function')" +
+        "return JSON.stringify(a.set('teleportNow',{x:" + Number(x) + ",y:" + Number(y) + "}));" +
+        "return JSON.stringify({ok:false,message:'no teleportNow'})}catch(e){return JSON.stringify({ok:false,message:String(e)})}})()"
+      );
+      var info = null;
+      try { info = JSON.parse(raw); } catch (e) { info = null; }
+      if (!info || !info.ok) {
+        evalJs(
+          "(function(){try{window.__zzAssist&&window.__zzAssist.set&&window.__zzAssist.set('blinkTo'," +
+          "{x:" + Number(x) + ",y:" + Number(y) + ",mode:'instant'});}catch(e){}})()"
+        );
+        await sleep(900);
+        return distTo(playerPos(), x, y) <= 320;
+      }
+      await sleep(220);
+      var pos = playerPos();
+      if (distTo(pos, x, y) <= 280) return true;
+      if (last && pos && distTo(pos, last.x, last.y) < 12) stalled += 1;
+      else stalled = 0;
+      last = pos;
+      if (stalled >= 4) break;
+    }
+    return false;
+  }
+
+  async function waitCollectDone(keyword, since) {
+    ensureCollectWatch();
+    var deadline = Date.now() + COLLECT_MAX_WAIT_MS;
+    while (Date.now() < deadline) {
+      if (state.stop) throw new Error("STOP");
+      var events = window.__zzCollectLog || [];
+      for (var i = 0; i < events.length; i += 1) {
+        var ev = events[i];
+        if (!ev || !ev.hero) continue;
+        if ((Number(ev.t) || 0) < since) continue;
+        if (ev.kind !== "done") continue;
+        if (collectMatches(keyword, ev.drops || [])) {
+          return { ok: true, drops: ev.drops || [] };
+        }
+      }
+      await sleep(250);
+    }
+    return { ok: false, drops: [] };
+  }
+
+  async function cmdCollectCoord(args) {
+    var x = num(args, 0, "X 坐标");
+    var y = num(args, 1, "Y 坐标");
+    var keyword = args.length > 2 && String(args[2] || "").trim()
+      ? String(args[2]).trim() : "活动";
+    ensureCollectWatch();
+    state.text = "瞬移到坐标 (" + Math.round(x) + "," + Math.round(y) + ")…";
+    var ok = await gotoCoord(x, y);
+    if (!ok) {
+      state.text = "瞬移没到位（目标可能不可达）";
+      return;
+    }
+    var since = Date.now();
+    var result = await waitCollectDone(keyword, since);
+    if (result.ok) {
+      var names = [];
+      (result.drops || []).slice(0, 4).forEach(function (drop) {
+        if (!drop || !drop.name) return;
+        var count = Number(drop.count) || 0;
+        names.push(count > 0 ? String(drop.name) + "×" + count : String(drop.name));
+      });
+      state.text = "采到了：" + (names.join("、") || keyword);
+    } else {
+      state.text = "这个坐标没确认采到";
+    }
+    state.result = state.text;
+  }
+
+  async function cmdTeleport(args) {
+    var x = num(args, 0, "X 坐标");
+    var y = num(args, 1, "Y 坐标");
+    state.text = "瞬移到 (" + Math.round(x) + "," + Math.round(y) + ")…";
+    var ok = await gotoCoord(x, y);
+    state.text = ok
+      ? "已到达 (" + Math.round(x) + "," + Math.round(y) + ")"
+      : "瞬移没到位（目标可能不可达）";
+    state.result = state.text;
+  }
+
+  function cmdPos() {
+    var p = playerPos();
+    if (!p) { state.text = "读不到当前位置"; return; }
+    state.text = "当前位置：(" + Math.round(p.x) + "," + Math.round(p.y) + ")";
+    state.result = state.text;
+  }
+
+  function cmdGetCoord() {
+    var p = playerPos();
+    if (!p) { state.text = "读不到当前位置"; return; }
+    state.text = "瞬移(" + Math.round(p.x) + "," + Math.round(p.y) + ")";
+    state.result = state.text;
+  }
+
+  async function cmdOpenChest(args) {
+    var count = args.length ? Math.max(1, Math.round(num(args, 0, "宝箱数量"))) : 1;
+    var snap = assistSnapshot();
+    if (!snap) { state.text = "自动宝箱还没就绪"; return; }
+    var before = Number((snap.chest || {}).count) || 0;
+    var raw = evalJs(
+      "(function(){try{return JSON.stringify(window.__zzAssist.set('chest',{enabled:true,intervalMs:2000}))}" +
+      "catch(e){return JSON.stringify({ok:false,message:String(e)})}})()"
+    );
+    var res = null;
+    try { res = JSON.parse(raw); } catch (e) { res = null; }
+    if (!res || !res.ok) {
+      state.text = "开宝箱失败：" + ((res && res.message) || "未知原因");
+      return;
+    }
+    var deadline = Date.now() + Math.max(15000, count * 10000);
+    var opened = 0;
+    try {
+      while (Date.now() < deadline) {
+        if (state.stop) throw new Error("STOP");
+        await sleep(500);
+        snap = assistSnapshot();
+        if (!snap) continue;
+        opened = (Number((snap.chest || {}).count) || 0) - before;
+        if (opened >= count) break;
+      }
+    } finally {
+      evalJs("(function(){try{window.__zzAssist.set('chest',false)}catch(e){}})()");
+    }
+    state.text = "开宝箱：" + opened + "/" + count;
+    state.result = state.text;
+  }
+
   async function cmdCollect(args) {
     var keyword = args && String(args[0] || "").trim() ? String(args[0]).trim() : "活动";
     ensureCollectWatch();
+    if (state.recordCoords) {
+      var p = playerPos();
+      state.recordedCoords.push({ x: p ? p.x : 0, y: p ? p.y : 0, keyword: keyword });
+      state.text = "记录坐标 (" + Math.round(p ? p.x : 0) + "," + Math.round(p ? p.y : 0) + ")，不采集";
+      return;
+    }
     state.text = "等游戏自己采集「" + keyword + "」…";
 
     var now = Date.now();
@@ -639,6 +875,7 @@
     } else {
       state.text = "没有等到「" + keyword + "」采集（附近没有就继续）";
     }
+    state.result = state.text;
   }
 
   async function runOne(step) {
@@ -652,6 +889,11 @@
     if (n === "传送" || n === "teleport") return cmdTeleport(step.args);
     if (n === "跳一跳" || n === "自动跳" || n === "jumpjump") return cmdAutoJump(step.args);
     if (n === "采集" || n === "collect") return cmdCollect(step.args);
+    if (n === "采集坐标" || n === "坐标采集" || n === "collecthere") return cmdCollectCoord(step.args);
+    if (n === "取坐标" || n === "坐标" || n === "查坐标") return cmdGetCoord(step.args);
+    if (n === "瞬移" || n === "闪现" || n === "tp") return cmdTeleport(step.args);
+    if (n === "当前位置" || n === "我在哪" || n === "pos") return cmdPos(step.args);
+    if (n === "开宝箱" || n === "开箱" || n === "chest") return cmdOpenChest(step.args);
     if (n === "跳转" || n === "jump") {
       var no = Number(step.args && step.args[0]);
       if (!isFinite(no) || no < 1) throw new Error("跳转的槽位编号必须是数字");
@@ -665,7 +907,8 @@
   function snapshot() {
     return {
       running: state.running, step: state.step, total: state.total,
-      text: state.text, error: state.error, name: state.name, slot: state.slot
+      text: state.text, error: state.error, name: state.name, slot: state.slot,
+      recordedCoords: state.recordedCoords || [], result: state.result || ""
     };
   }
 
@@ -692,7 +935,10 @@
     state.step = 0;
     state.total = slots[slot].length;
     state.text = "";
+    state.result = "";
     state.collectWatchError = "";
+    state.recordCoords = !!(payload && typeof payload === 'object' && payload.recordCoords);
+    state.recordedCoords = [];
     try { installCollectWatch(); window.__zzCollectConsumed = Date.now(); } catch (e) {}
     state.done = (async function () {
       try {
@@ -852,7 +1098,7 @@
   }
 
   window.__zzRun = {
-    v: 2, MAPPING: window.__zzRunMapping || { builds: {} },
+    v: 4, MAPPING: window.__zzRunMapping || { builds: {} },
     MOVE: window.__zzRunMove || {}, snapshot: snapshot,
     start: start, run: run, stop: stop,
     recordStart: recordStart, recordPoll: recordPoll, recordStop: recordStop

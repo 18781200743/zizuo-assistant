@@ -29,12 +29,14 @@ CALL_TIMEOUT = 6.0
 _FEATURE_LABEL = {
     "mob": "小怪死亡等待",
     "boss": "BOSS 死亡等待",
+    "chest": "自动宝箱",
+    "fog": "解锁迷雾",
+    "longRange": "实验远程攻击",
     "redPacket": "快速抢红包",
     "damage": "英雄倍伤",
     "vision": "视野修改",
     "cooldown": "技能冷却",
     "revive": "快速复活",
-    "heroRevive": "英雄复活时间",
     "stopAll": "全部关闭",
 }
 
@@ -46,8 +48,8 @@ _COMBAT_KEYS = ("damage", "vision", "cooldown")
 # 以前把 _desired 全量重放，页面每次重载都会再闪一次/再飞一次，
 # 表现就是「人在走，但一直被拽回上一个闪现点」。
 _PERSISTENT_FEATURES = {
-    "mob", "boss", "redPacket",
-    "revive", "heroRevive",
+    "mob", "boss", "chest", "fog", "redPacket",
+    "revive",
     "damage", "shield", "vision", "cooldown",
 }
 
@@ -135,15 +137,20 @@ def _save_stats(data: Dict[str, Any]) -> None:
         pass
 
 
-def _merge_daily(stats: Dict[str, Any], key: str, date: str, value: Any) -> None:
-    """同一天的计数只增不减：页面刷新清零时用落盘值兜住。"""
+def _merge_daily(stats: Dict[str, Any], key: str, date: str, value: Any, replace: bool = False) -> None:
+    """同一天的计数默认只增不减：页面刷新清零时用落盘值兜住。
+
+    ``replace=True`` 用于「精确金额」这种可信来源：旧版本按余额增量记的数字可能虚高，
+    新版拿到精确值后要允许把落盘值改小，不能一直保留错误的 227。
+    """
     if not date:
         return
     if not isinstance(value, (int, float)) or value < 0:
         return
     old = stats.get(key) or {}
     if isinstance(old, dict) and old.get("date") == date:
-        stats[key] = {"date": date, "value": max(int(old.get("value") or 0), int(value))}
+        old_value = int(old.get("value") or 0)
+        stats[key] = {"date": date, "value": int(value) if replace else max(old_value, int(value))}
     else:
         stats[key] = {"date": date, "value": int(value)}
 
@@ -454,9 +461,9 @@ class GameAssist:
     def _red_fast_loop(self) -> None:
         """红包兜底：用 CDP 直接推进页面里的扫描，绕开浏览器的后台定时器节流。
 
-        浏览器会把后台窗口的 setInterval 压到 1 秒（甚至更久），光靠页面定时器
-        切走窗口就会变慢。Runtime.evaluate 不是页面定时器，不受这个限制。
-        两套同时跑不会重复领：页面里 tickRed 自己按 50ms 间隔 + 已领 id 去重。
+        页面已经挂上游戏事件总线时，红包由事件回调即时领取，这里只做低频兜底；
+        订阅失败时才按界面的 tickMs 高频推进。Runtime.evaluate 不是页面定时器，
+        切走窗口/最小化也不受浏览器节流影响。
         """
         expr = (
             "window.__zzAssist && window.__zzAssist.__redTick"
@@ -527,7 +534,7 @@ class GameAssist:
         if not isinstance(state, dict) or not state:
             return
         if feature == "stopAll":
-            for key in ("mob", "boss", "redPacket"):
+            for key in ("mob", "boss", "chest", "redPacket"):
                 item = state.get(key)
                 if isinstance(item, dict):
                     item["enabled"] = False
@@ -543,28 +550,16 @@ class GameAssist:
             if isinstance(revive, dict):
                 revive["enabled"] = False
                 revive["reason"] = "已关闭"
-            hero_revive = state.get("heroRevive")
-            if isinstance(hero_revive, dict):
-                hero_revive["enabled"] = False
-                hero_revive["reason"] = "已关闭"
             return
-        if feature == "heroRevive":
-            item = state.get("heroRevive")
+        if feature == "chest":
+            item = state.get("chest")
             if isinstance(item, dict):
                 if isinstance(value, dict):
-                    try:
-                        seconds = float(value.get("seconds") or 0)
-                    except (TypeError, ValueError):
-                        seconds = 0.0
+                    enabled = bool(value.get("enabled"))
                 else:
-                    try:
-                        seconds = float(value or 0)
-                    except (TypeError, ValueError):
-                        seconds = 0.0
-                item["enabled"] = seconds > 0
-                if seconds > 0:
-                    item["seconds"] = seconds
-                item["reason"] = "正在开启…" if seconds > 0 else "正在关闭…"
+                    enabled = bool(value)
+                item["enabled"] = enabled
+                item["reason"] = "正在开启…" if enabled else "正在关闭…"
             return
         if feature == "revive":
             item = state.get("revive")
@@ -808,6 +803,53 @@ class GameAssist:
         except Exception:  # noqa: BLE001
             return {}
 
+    def guild_intel_start(self, camp: int = 0) -> dict:
+        """开始查询公会据点情报；camp 0=全部，1=我方，2=敌方。"""
+        try:
+            self.bridge.ensure_runtime()
+            raw = self.bridge.eval_js(
+                "JSON.stringify(window.__zzAssist && window.__zzAssist.guildIntelStart "
+                "? window.__zzAssist.guildIntelStart(%d) : null)" % int(camp)
+            )
+            return json.loads(raw or "null") or {}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def guild_intel_state(self) -> dict:
+        """读取公会情报查询进度和结果。"""
+        try:
+            raw = self.bridge.eval_js(
+                "JSON.stringify(window.__zzAssist && window.__zzAssist.guildIntelState "
+                "? window.__zzAssist.guildIntelState() : null)"
+            )
+            return json.loads(raw or "null") or {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def guild_teams_start(self, camp: int, stronghold: int) -> dict:
+        """开始读取一个据点里每个成员的三个队战力。"""
+        try:
+            self.bridge.ensure_runtime()
+            raw = self.bridge.eval_js(
+                "JSON.stringify(window.__zzAssist && window.__zzAssist.guildTeamsStart "
+                "? window.__zzAssist.guildTeamsStart(%d, %d) : null)"
+                % (int(camp), int(stronghold))
+            )
+            return json.loads(raw or "null") or {}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
+    def guild_teams_state(self) -> dict:
+        """读取成员分队战力的查询进度。"""
+        try:
+            raw = self.bridge.eval_js(
+                "JSON.stringify(window.__zzAssist && window.__zzAssist.guildTeamsState "
+                "? window.__zzAssist.guildTeamsState() : null)"
+            )
+            return json.loads(raw or "null") or {}
+        except Exception:  # noqa: BLE001
+            return {}
+
     def reload_map_now(self) -> bool:
         """立刻重进当前地图（刷怪）。"""
         try:
@@ -951,8 +993,16 @@ class GameAssist:
                 self.log(f"抢到红包：今日 {count} 个 · {green} 绿钻")
         self._last_red_log = (count, green)
         before = json.dumps(self._stats, sort_keys=True)
+        # 页面有精确金额时以它为准（允许改小，修正旧版本虚高的余额统计）；红包个数仍只增不减
+        green_exact = bool(red.get("greenExactCount"))
         _merge_daily(self._stats, "redCount", str(red.get("date") or ""), red.get("today"))
-        _merge_daily(self._stats, "redGreen", str(red.get("date") or ""), red.get("green"))
+        _merge_daily(
+            self._stats,
+            "redGreen",
+            str(red.get("date") or ""),
+            red.get("green"),
+            replace=green_exact,
+        )
         _merge_daily(self._stats, "gold", str(gold.get("date") or ""), gold.get("today"))
         if json.dumps(self._stats, sort_keys=True) != before:
             _save_stats(self._stats)

@@ -11,6 +11,7 @@ import threading
 import time
 import webbrowser
 import tkinter as tk
+from datetime import date, datetime, timedelta
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any, Dict, List
 
@@ -36,6 +37,7 @@ from .cdp_click import find_page_ws
 from .game_assist import GameAssist, load_mapping
 from .instruction_library import (
     CATEGORY_ALL,
+    convert_to_coords,
     format_content,
     library_instructions,
     load_library,
@@ -47,6 +49,7 @@ from .commands_store import SLOT_COUNT, load_slots, save_slots, set_slot, slot_l
 from .command_recorder import CommandRecorder
 from .build_info import APP_VERSION, dev_mode
 from .gacha_cdp import GachaCdp
+from .camp_official import CampOfficial, CampOfficialError, parse_conf
 
 # 是否允许「用系统浏览器打开游戏」。
 # 先关闭：浏览器里没有 9229 调试端口，辅助/抽卡注入不了。以后要恢复改成 True。
@@ -141,76 +144,6 @@ def _vision_mode(text: Any) -> int:
     return -1
 
 
-# 快速复活方式
-REVIVE_INSTANT = "立即复活（原地秒起，20 绿币/次）"
-REVIVE_TP = "快速复活（免费，0.1 秒，原地，怪不回血，推荐）"
-REVIVE_FREE = "免费回营地复活（不花道具/广告）"
-REVIVE_ITEM = "道具复活（消耗复活道具）"
-REVIVE_AD = "广告复活（看广告，不花道具）"
-REVIVE_CAMP = "回营地复活（放弃战斗，回营地满血）"
-REVIVE_CAMPFLY = "回营地复活（队伍留在营地，不飞回）"
-REVIVE_CHOICES = [REVIVE_TP, REVIVE_INSTANT, REVIVE_FREE, REVIVE_ITEM, REVIVE_AD, REVIVE_CAMP, REVIVE_CAMPFLY]
-
-
-def _revive_text(mode: Any) -> str:
-    return {
-        "instant": REVIVE_INSTANT,
-        "tp": REVIVE_TP,
-        "free": REVIVE_FREE,
-        "ad": REVIVE_AD,
-        "camp": REVIVE_CAMP,
-        "campfly": REVIVE_CAMPFLY,
-    }.get(str(mode or "").strip().lower(), REVIVE_ITEM)
-
-
-def _revive_mode(text: Any) -> str:
-    value = str(text or "")
-    if value == REVIVE_INSTANT:
-        return "instant"
-    if value == REVIVE_TP:
-        return "tp"
-    if value == REVIVE_FREE:
-        return "free"
-    if value == REVIVE_AD:
-        return "ad"
-    if value == REVIVE_CAMP:
-        return "camp"
-    if value == REVIVE_CAMPFLY:
-        return "campfly"
-    return "item"
-
-
-# 单英雄复活的方式
-HERO_REVIVE_TIMER = "本地计时复活（倒计时改 N 秒）"
-HERO_REVIVE_ITEM = "服务器复活（道具）"
-HERO_REVIVE_AD = "服务器复活（广告）"
-HERO_REVIVE_CAMPFLY = "回营地复活（队伍留在营地）"
-HERO_REVIVE_CHOICES = [
-    HERO_REVIVE_ITEM,
-    HERO_REVIVE_AD,
-    HERO_REVIVE_CAMPFLY,
-]
-
-
-def _hero_revive_text(mode: Any) -> str:
-    return {
-        "timer": HERO_REVIVE_TIMER,
-        "ad": HERO_REVIVE_AD,
-        "campfly": HERO_REVIVE_CAMPFLY,
-    }.get(str(mode or "").strip().lower(), HERO_REVIVE_ITEM)
-
-
-def _hero_revive_mode(text: Any) -> str:
-    value = str(text or "")
-    if value == HERO_REVIVE_TIMER:
-        return "timer"
-    if value == HERO_REVIVE_AD:
-        return "ad"
-    if value == HERO_REVIVE_CAMPFLY:
-        return "campfly"
-    return "item"
-
-
 class AppUI:
     def __init__(self) -> None:
         self.root = tk.Tk()
@@ -234,6 +167,8 @@ class AppUI:
         threading.Thread(target=self._config_saver_loop, daemon=True).start()
         # 后台线程只往队列里丢日志，由 UI 线程统一写进日志框（跨线程操作 Tk 会卡死/丢日志）
         self._log_queue: "queue.Queue[str]" = queue.Queue()
+        # 运行命令页只显示指令日志，辅助状态日志单独走 _log_queue
+        self._cmd_log_queue: "queue.Queue[str]" = queue.Queue()
         assist_cfg = normalize_assist(self.config.get("assist"))
         self.assist = GameAssist(
             self.append_log,
@@ -256,6 +191,9 @@ class AppUI:
             on_slot=self._on_instruction_slot,
         )
         self._cmd_events: "queue.Queue[tuple]" = queue.Queue()
+        self._convert_mode = False
+        self._convert_source = ""
+        self._convert_pending = None
         # 开发模式：源码运行显示开发功能；打包成 exe 默认隐藏（--dev / ZIZUO_DEV=1 可强制打开）
         self.dev_mode = dev_mode()
         self.card_vars: Dict[str, tk.BooleanVar] = {}
@@ -624,8 +562,9 @@ class AppUI:
         self.root.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
         self._switch_mode("home")
 
-        # 日志框已去掉（用户要求）
-        self.log = None
+        # 日志框：运行命令页里有
+        if not hasattr(self, "log"):
+            self.log = None
 
         self.root.after(200, self._tick_cursor)
 
@@ -1067,102 +1006,6 @@ class AppUI:
         self._home_bg_photo = photo
         return photo
 
-    def _pick_home_bg(self) -> None:
-        path = filedialog.askopenfilename(
-            parent=self.root,
-            title="选择主页背景图片",
-            filetypes=[("图片", "*.png *.jpg *.jpeg *.webp *.bmp"), ("所有文件", "*.*")],
-        )
-        if not path:
-            return
-        try:
-            from PIL import Image
-
-            im = Image.open(path)
-            im.load()
-            if im.width < 200 or im.height < 200:
-                raise ValueError("图片太小（至少 200×200）")
-        except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("更换背景", "图片打不开：%s" % exc)
-            return
-        try:
-            folder = os.path.join(project_root(), "saves", "backgrounds")
-            os.makedirs(folder, exist_ok=True)
-            ext = os.path.splitext(path)[1].lower() or ".png"
-            target = os.path.join(folder, "home_bg" + ext)
-            import shutil
-
-            shutil.copyfile(path, target)
-        except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("更换背景", "保存失败：%s" % exc)
-            return
-        try:
-            ui = self.config.get("ui")
-            if not isinstance(ui, dict):
-                ui = {}
-            ui["bg_image"] = target
-            self.config["ui"] = ui
-            self._save_config_async()
-        except Exception:  # noqa: BLE001
-            pass
-        self._home_bg_key = None
-        self._draw_home()
-        self.append_log("主页背景已更换：%s" % target)
-
-    def _home_bg_options(self):
-        folder = os.path.join(project_root(), "saves", "backgrounds")
-        items = [""]
-        try:
-            for name in sorted(os.listdir(folder)):
-                if name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
-                    items.append(os.path.join(folder, name))
-        except OSError:
-            pass
-        return items
-
-    def _cycle_home_bg(self) -> None:
-        options = self._home_bg_options()
-        if len(options) <= 1:
-            self._pick_home_bg()
-            return
-        current = self._home_bg_custom_path()
-        try:
-            index = options.index(current)
-        except ValueError:
-            index = -1
-        target = options[(index + 1) % len(options)]
-        try:
-            ui = self.config.get("ui")
-            if not isinstance(ui, dict):
-                ui = {}
-            if target:
-                ui["bg_image"] = target
-            else:
-                ui.pop("bg_image", None)
-            self.config["ui"] = ui
-            self._save_config_async()
-        except Exception:  # noqa: BLE001
-            pass
-        self._home_bg_key = None
-        self._draw_home()
-        try:
-            self.append_log("已切换主页背景：%s" % (os.path.basename(target) if target else "默认"))
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _reset_home_bg(self) -> None:
-        try:
-            ui = self.config.get("ui")
-            if isinstance(ui, dict):
-                ui.pop("bg_image", None)
-                self.config["ui"] = ui
-                self._save_config_async()
-        except Exception:  # noqa: BLE001
-            pass
-        self._home_bg_key = None
-        self._draw_home()
-        self.append_log("主页背景已恢复默认")
-
     def _frosted(self, w: int, h: int, box, tint, alpha: float, radius: float, key: str):
         """从背景裁一块做磨砂玻璃卡片（圆角），按尺寸缓存。"""
         cache = getattr(self, "_frosted_cache", {})
@@ -1482,27 +1325,6 @@ class AppUI:
             w / 2, sy(2006), text="脚本版本 %s" % APP_VERSION,
             fill="#a9b8d4", font=(ui_font, 9),
         )
-        c.create_text(
-            w * 0.20, sy(2036), text="切换背景", fill="#9fd0ff", font=(ui_font, 9),
-            tags=("home_cyclebg",),
-        )
-        c.create_text(
-            w * 0.50, sy(2036), text="更换背景", fill="#9fd0ff", font=(ui_font, 9),
-            tags=("home_pickbg",),
-        )
-        c.create_text(
-            w * 0.80, sy(2036), text="恢复默认", fill="#9fd0ff", font=(ui_font, 9),
-            tags=("home_resetbg",),
-        )
-        c.tag_bind("home_cyclebg", "<Button-1>", lambda _e: self._cycle_home_bg())
-        c.tag_bind("home_cyclebg", "<Enter>", lambda _e: c.configure(cursor="hand2"))
-        c.tag_bind("home_cyclebg", "<Leave>", lambda _e: c.configure(cursor=""))
-        c.tag_bind("home_pickbg", "<Button-1>", lambda _e: self._pick_home_bg())
-        c.tag_bind("home_pickbg", "<Enter>", lambda _e: c.configure(cursor="hand2"))
-        c.tag_bind("home_pickbg", "<Leave>", lambda _e: c.configure(cursor=""))
-        c.tag_bind("home_resetbg", "<Button-1>", lambda _e: self._reset_home_bg())
-        c.tag_bind("home_resetbg", "<Enter>", lambda _e: c.configure(cursor="hand2"))
-        c.tag_bind("home_resetbg", "<Leave>", lambda _e: c.configure(cursor=""))
 
     def _show_about(self) -> None:
         messagebox.showinfo(
@@ -1747,6 +1569,7 @@ class AppUI:
         items = [
             ("地图 / 红包", "map", "teal"),
             ("复活 / 闪现", "revive", "orange"),
+            ("战斗参数", "combat", "red"),
             ("抽卡", "gacha", "teal"),
             ("运行命令", "commands", "teal"),
             ("功能玩法", "play", "teal"),
@@ -1888,42 +1711,56 @@ class AppUI:
 
         # ---------- 地图刷新 ----------
         refresh = ttk.LabelFrame(parent, text="地图刷新", padding=6)
-        refresh.columnconfigure(4, weight=1)
+        refresh.columnconfigure(0, weight=1)
+        refresh.columnconfigure(1, weight=1)
 
-        ttk.Label(refresh, text="小怪死亡后等待").grid(row=0, column=0, sticky=tk.W)
+        mob_row = ttk.Frame(refresh)
+        mob_row.grid(row=0, column=0, sticky=tk.W)
+        ttk.Label(mob_row, text="小怪").pack(side=tk.LEFT)
         self.assist_mob_var = tk.StringVar(value=_seconds_text(assist.get("mob_seconds", 1)))
-        ttk.Entry(refresh, textvariable=self.assist_mob_var, width=6, justify="center").grid(row=0, column=1, padx=(8, 2))
-        ttk.Label(refresh, text="秒").grid(row=0, column=2, sticky=tk.W)
-        self.assist_mob_btn = ttk.Button(refresh, text="开启", width=10, command=lambda: self.toggle_assist("mob"))
-        self.assist_mob_btn.grid(row=0, column=3, padx=(6, 4))
+        ttk.Entry(mob_row, textvariable=self.assist_mob_var, width=5, justify="center").pack(
+            side=tk.LEFT, padx=(6, 2)
+        )
+        ttk.Label(mob_row, text="秒").pack(side=tk.LEFT)
+        self.assist_mob_btn = ttk.Button(
+            mob_row, text="开启", width=8, command=lambda: self.toggle_assist("mob")
+        )
+        self.assist_mob_btn.pack(side=tk.LEFT, padx=(8, 0))
         self.assist_mob_status = tk.StringVar(value="待接入")
-        # 小怪/BOSS 只保留一行总状态；详细原因写进变量用于排查，不再单独占一行
         self.assist_map_summary = tk.StringVar(value="地图刷新：未开启")
-        ttk.Label(
-            refresh, textvariable=self.assist_map_summary, foreground="#9fb0c9",
-            wraplength=420, justify=tk.LEFT,
-        ).grid(row=1, column=0, columnspan=5, sticky=tk.W, pady=(2, 0))
 
-        ttk.Label(refresh, text="BOSS 死亡后等待").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
+        boss_row = ttk.Frame(refresh)
+        boss_row.grid(row=0, column=1, sticky=tk.W)
+        ttk.Label(boss_row, text="BOSS").pack(side=tk.LEFT)
         self.assist_boss_var = tk.StringVar(value=_seconds_text(assist.get("boss_seconds", 3)))
-        ttk.Entry(refresh, textvariable=self.assist_boss_var, width=6, justify="center").grid(row=2, column=1, padx=(8, 2), pady=(6, 0))
-        ttk.Label(refresh, text="秒").grid(row=2, column=2, sticky=tk.W, pady=(6, 0))
-        self.assist_boss_btn = ttk.Button(refresh, text="开启", width=10, command=lambda: self.toggle_assist("boss"))
-        self.assist_boss_btn.grid(row=2, column=3, padx=(6, 4), pady=(6, 0))
+        ttk.Entry(boss_row, textvariable=self.assist_boss_var, width=5, justify="center").pack(
+            side=tk.LEFT, padx=(6, 2)
+        )
+        ttk.Label(boss_row, text="秒").pack(side=tk.LEFT)
+        self.assist_boss_btn = ttk.Button(
+            boss_row, text="开启", width=8, command=lambda: self.toggle_assist("boss")
+        )
+        self.assist_boss_btn.pack(side=tk.LEFT, padx=(8, 0))
         self.assist_boss_status = tk.StringVar(value="待接入")
+
+        action_row = ttk.Frame(refresh)
+        action_row.grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+        ttk.Button(action_row, text="清除卡图", width=10, command=self.clear_stuck).pack(
+            side=tk.LEFT
+        )
+        self._chest_toggle_pending = 0.0
+        self.assist_chest_var = tk.BooleanVar(value=False)
+        self.assist_chest_check = ttk.Checkbutton(
+            action_row, text="自动开宝箱", variable=self.assist_chest_var,
+            command=lambda: self.toggle_assist("chest"),
+        )
+        self.assist_chest_check.pack(side=tk.LEFT, padx=(14, 0))
+        self.assist_chest_status = tk.StringVar(value="尚未开启")
+
         self.assist_gold_var = tk.StringVar(value="BOSS 金币 0")
-        ttk.Label(refresh, textvariable=self.assist_gold_var, foreground="#fbbf24").grid(
-            row=5, column=0, columnspan=2, sticky=tk.W, pady=(6, 0)
-        )
-        ttk.Button(refresh, text="清除卡图", width=10, command=self.clear_stuck).grid(
-            row=4, column=0, sticky=tk.W, pady=(8, 0)
-        )
         ttk.Label(
-            refresh,
-            text="传送/回城没反应时点一下",
-            foreground="#9fb0c9",
-            wraplength=200,
-        ).grid(row=4, column=1, columnspan=4, sticky=tk.W, padx=(8, 0), pady=(8, 0))
+            refresh, textvariable=self.assist_gold_var, foreground="#fbbf24"
+        ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
 
         # ---------- 红包 ----------
         free = ttk.LabelFrame(parent, text="红包", padding=6)
@@ -1936,13 +1773,13 @@ class AppUI:
         self.assist_red_btn.grid(row=0, column=3, padx=(6, 4))
         self.assist_red_status = tk.StringVar(value="尚未开启")
 
-        ttk.Label(free, text="红包间隔").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
+        ttk.Label(free, text="红包兜底").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
         self.assist_red_ms_var = tk.StringVar(value=str(assist.get("red_interval_ms", 20)))
         ttk.Entry(
             free, textvariable=self.assist_red_ms_var, width=6, justify="center",
         ).grid(row=2, column=1, sticky=tk.W, padx=6, pady=(6, 0))
         ttk.Label(
-            free, text="毫秒（10-1000，越小越快）", foreground="#9fb0c9",
+            free, text="毫秒", foreground="#9fb0c9",
         ).grid(row=2, column=2, columnspan=3, sticky=tk.W, pady=(6, 0))
 
         # 状态单独占一行，避免和按钮挤在一起被截断
@@ -1953,57 +1790,90 @@ class AppUI:
 
         # ---------- 快速复活 ----------
         revive = ttk.LabelFrame(parent, text="快速复活", padding=6)
-        revive.columnconfigure(3, weight=1)
+        revive.columnconfigure(4, weight=1)
         self._revive_flash_job = None
         self._revive_btn_pending = 0.0
         self.assist_revive_btn = ttk.Button(
-            revive, text="快速复活", width=11, command=self.toggle_revive_auto,
+            revive, text="快速复活", width=9, command=self.toggle_revive_auto,
             style="Accent.TButton",
         )
         self.assist_revive_btn.grid(row=0, column=0, sticky=tk.W)
         self.assist_revive_now_btn = ttk.Button(
-            revive, text="手动复活", width=11, command=self.revive_now
+            revive, text="手动复活", width=9, command=self.revive_now
         )
-        self.assist_revive_now_btn.grid(row=0, column=1, padx=(6, 0))
+        self.assist_revive_now_btn.grid(row=0, column=1, padx=(5, 0))
         self.assist_clear_stuck_btn = ttk.Button(
-            revive, text="清除卡图", width=11, command=self.clear_stuck
+            revive, text="清除卡图", width=9, command=self.clear_stuck
         )
-        self.assist_clear_stuck_btn.grid(row=0, column=2, padx=(6, 0))
+        self.assist_clear_stuck_btn.grid(row=0, column=2, padx=(5, 0))
+        self.assist_fog_btn = ttk.Button(
+            revive, text="解锁迷雾", width=9, command=self.toggle_fog,
+        )
+        self.assist_fog_btn.grid(row=0, column=3, padx=(5, 0), sticky=tk.W)
+        self.assist_fog_status = tk.StringVar(value="")
+        self.assist_click_tp_var = tk.BooleanVar(value=False)
+        self.assist_click_tp_check = ttk.Checkbutton(
+            revive, text="鼠标瞬移", variable=self.assist_click_tp_var,
+            style="Toolbutton", command=self.toggle_click_teleport,
+        )
+        self.assist_click_tp_check.grid(row=0, column=4, padx=(5, 0), sticky=tk.W)
         self.assist_revive_status = tk.StringVar(value="")
+        timing = ttk.Frame(revive)
+        timing.grid(row=1, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        ttk.Label(timing, text="检测间隔").pack(side=tk.LEFT)
+        self.assist_revive_scan_var = tk.StringVar(value=str(assist.get("revive_scan_ms", 100)))
+        self.assist_revive_scan_entry = ttk.Entry(
+            timing, textvariable=self.assist_revive_scan_var, width=6, justify="center",
+        )
+        self.assist_revive_scan_entry.pack(side=tk.LEFT, padx=4)
+        ttk.Label(timing, text="毫秒").pack(side=tk.LEFT)
+        ttk.Label(timing, text="MEMK 等待").pack(side=tk.LEFT, padx=(12, 0))
+        self.assist_revive_memk_var = tk.StringVar(value=str(assist.get("revive_memk_ms", 800)))
+        self.assist_revive_memk_entry = ttk.Entry(
+            timing, textvariable=self.assist_revive_memk_var, width=6, justify="center",
+        )
+        self.assist_revive_memk_entry.pack(side=tk.LEFT, padx=4)
+        ttk.Label(timing, text="毫秒").pack(side=tk.LEFT)
+        cooldown = ttk.Frame(revive)
+        cooldown.grid(row=2, column=0, columnspan=5, sticky=tk.W, pady=(2, 0))
+        ttk.Label(cooldown, text="复活冷却").pack(side=tk.LEFT)
+        self.assist_revive_cooldown_var = tk.StringVar(value=str(assist.get("revive_cooldown_ms", 500)))
+        self.assist_revive_cooldown_entry = ttk.Entry(
+            cooldown, textvariable=self.assist_revive_cooldown_var, width=6, justify="center",
+        )
+        self.assist_revive_cooldown_entry.pack(side=tk.LEFT, padx=4)
+        ttk.Label(cooldown, text="毫秒").pack(side=tk.LEFT)
+        for entry in (
+            self.assist_revive_scan_entry,
+            self.assist_revive_memk_entry,
+            self.assist_revive_cooldown_entry,
+        ):
+            entry.bind("<Return>", self._apply_revive_timing)
+            entry.bind("<FocusOut>", self._apply_revive_timing)
         ttk.Label(
-            revive, textvariable=self.assist_revive_status, foreground="#4ade80", wraplength=330
-        ).grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=(4, 0))
+            revive, textvariable=self.assist_revive_status, foreground="#4ade80", wraplength=440
+        ).grid(row=3, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
 
         # ---------- 闪现寻怪 ----------
         blink = ttk.LabelFrame(parent, text="闪现寻怪", padding=6)
-        ttk.Label(blink, text="方式").grid(row=0, column=0, sticky=tk.W)
+        blink.columnconfigure(6, weight=1)
         self.assist_blink_mode_var = tk.StringVar(value="瞬移")
-        ttk.Combobox(
-            blink, textvariable=self.assist_blink_mode_var, values=["瞬移", "飞过去"],
-            width=6, state="readonly",
-        ).grid(row=0, column=1, sticky=tk.W, padx=4)
-        ttk.Label(blink, text="筛选").grid(row=0, column=2, sticky=tk.W, padx=(8, 0))
+        ttk.Label(blink, text="筛选").grid(row=0, column=0, sticky=tk.W)
         self.assist_monster_filter_var = tk.StringVar(value="全部")
         filter_box = ttk.Combobox(
             blink, textvariable=self.assist_monster_filter_var, values=["全部", "BOSS", "小怪"],
-            width=6, state="readonly",
+            width=5, state="readonly",
         )
-        filter_box.grid(row=0, column=3, sticky=tk.W, padx=4)
+        filter_box.grid(row=0, column=1, sticky=tk.W, padx=(4, 6))
         filter_box.bind("<<ComboboxSelected>>", lambda _e: self.render_monster_list())
         ttk.Button(blink, text="刷新怪物", width=8, command=self.refresh_blink_list).grid(
-            row=0, column=4, sticky=tk.W, padx=(8, 0)
+            row=0, column=2, sticky=tk.W, padx=(0, 5)
         )
-        self.assist_blink_btn = ttk.Button(blink, text="过去", width=6, command=self.blink_assist)
-        self.assist_blink_btn.grid(row=0, column=5, padx=(6, 4))
-        self.assist_click_tp_var = tk.BooleanVar(value=False)
-        self.assist_click_tp_check = ttk.Checkbutton(
-            blink, text="鼠标瞬移", variable=self.assist_click_tp_var,
-            style="Toolbutton", command=self.toggle_click_teleport,
-        )
-        self.assist_click_tp_check.grid(row=0, column=6, padx=(6, 0))
-        self.assist_blink_status = tk.StringVar(value="点「刷新怪物」，选中一只再点「过去」")
+        self.assist_blink_btn = ttk.Button(blink, text="闪现", width=6, command=self.blink_assist)
+        self.assist_blink_btn.grid(row=0, column=3, sticky=tk.W, padx=(0, 6))
+        self.assist_blink_status = tk.StringVar(value="")
         ttk.Label(
-            blink, textvariable=self.assist_blink_status, foreground="#9fb0c9", wraplength=380,
+            blink, textvariable=self.assist_blink_status, foreground="#9fb0c9", wraplength=440,
             justify=tk.LEFT,
         ).grid(row=1, column=0, columnspan=7, sticky=tk.W, pady=(4, 0))
 
@@ -2071,6 +1941,16 @@ class AppUI:
         self.assist_cooldown_status = tk.StringVar(value="尚未开启")
         ttk.Label(combat, textvariable=self.assist_cooldown_status, foreground="#9fb0c9", wraplength=320).grid(row=2, column=4, sticky=tk.W, pady=(6, 0))
 
+        self.assist_long_btn = ttk.Button(
+            combat, text="实验：远程攻击", width=13, command=self.toggle_long_range,
+        )
+        self.assist_long_btn.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
+        self.assist_long_status = tk.StringVar(value="默认关闭；可能被服务器判定战斗数据不一致")
+        ttk.Label(
+            combat, textvariable=self.assist_long_status, foreground="#f87171",
+            wraplength=300, justify=tk.LEFT,
+        ).grid(row=3, column=2, columnspan=3, sticky=tk.W, padx=(8, 0), pady=(6, 0))
+
         ttk.Label(
             combat,
             text=(
@@ -2096,6 +1976,7 @@ class AppUI:
         self._tool_sections = {
             "map": refresh,
             "red": free,
+            "combat": combat,
             "revive": revive,
             "blink": blink,
         }
@@ -2161,6 +2042,10 @@ class AppUI:
             bar, text="运行", width=10, style="Accent.TButton", command=self.toggle_instruction
         )
         self.cmd_run_btn.pack(side=tk.RIGHT)
+        self.cmd_convert_btn = ttk.Button(
+            bar, text="运行并转坐标", width=13, command=self.run_and_convert
+        )
+        self.cmd_convert_btn.pack(side=tk.RIGHT, padx=(0, 6))
         self.cmd_status = tk.StringVar(value="编辑脚本，点「运行」")
         tk.Label(
             parent,
@@ -2298,7 +2183,7 @@ class AppUI:
             text=(
                 "一行一条指令，# 开头是注释。支持：移动(方向或角度,秒) / 等待(秒) / "
                 "点击(X%,Y%) / 滚轮(上|下|左|右,量[,X%,Y%]) / 传送(章节,地图[,大陆]，不用先回城) / "
-                "回城() / 采集(目标) / 跳转(槽位) / 停止()"
+                "瞬移(X,Y) / 当前位置() / 取坐标(目标) / 采集坐标(X,Y[,目标]) / 回城() / 采集(目标) / 跳转(槽位) / 停止()"
             ),
             foreground="#6b7280",
             wraplength=430,
@@ -2320,6 +2205,20 @@ class AppUI:
         self.cmd_text.bind("<<Modified>>", self._on_cmd_text_modified)
         self.cmd_text.bind("<Control-Return>", self._run_from_shortcut)
 
+        log_frame = ttk.LabelFrame(parent, text="坐标输出", padding=4)
+        log_frame.pack(fill=tk.BOTH, expand=False, pady=(6, 0))
+        self.log = tk.Text(
+            log_frame,
+            height=8,
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+            font=("Consolas", 9),
+        )
+        log_sb = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log.yview)
+        self.log.configure(yscrollcommand=log_sb.set)
+        self.log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        log_sb.pack(side=tk.RIGHT, fill=tk.Y)
+
         self._load_slot_into_editor()
 
     # ------------------------------------------------------------ 功能玩法
@@ -2340,13 +2239,24 @@ class AppUI:
         self._play_buttons: Dict[str, tk.Button] = {}
         self._play_panels: Dict[str, ttk.LabelFrame] = {}
         self._play_current = None
+        self._guild_rows: List[Dict[str, Any]] = []
+        self._guild_polling = False
+        self._guild_teams_cache: Dict[tuple, Dict[str, Any]] = {}
+        self._guild_teams_loading = False
+        self._guild_teams_key = None
+        self._guild_exporting = False
+        self._guild_export_pending = False
+        self._guild_export_rows: List[Dict[str, Any]] = []
+        self._guild_export_index = 0
+        self._guild_export_errors: List[str] = []
+        self._guild_export_retry = 0
 
         chooser = ttk.Frame(parent)
         chooser.pack(fill=tk.X, pady=(0, 8))
         for col in range(2):
             chooser.columnconfigure(col, weight=1)
-        # 功能玩法只保留「跳一跳」，其它玩法入口不再显示
-        play_items = [("plank", "跳一跳")]
+        # 功能玩法：跳一跳 + 百炼营地官方接口 + 公会情报
+        play_items = [("plank", "跳一跳"), ("camp", "百炼营地"), ("guild", "公会情报")]
         for index, (key, text) in enumerate(play_items):
             row, col = divmod(index, 2)
             span = 2 if index == len(play_items) - 1 and len(play_items) % 2 else 1
@@ -2405,7 +2315,116 @@ class AppUI:
         self._append_plank_log("跳一跳：进入秘境探宝后点「开始自动跳」。")
         self._play_panels["plank"] = plank
 
-        # 现在只保留跳一跳，进页面直接显示它
+        # ---- 百炼营地（微信小程序官方接口） ----
+        camp = ttk.LabelFrame(content, text="百炼营地", padding=8)
+        camp_top = ttk.Frame(camp)
+        camp_top.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(
+            camp_top, text="百炼营地福利活动",
+            font=("Microsoft YaHei UI", 10, "bold"), foreground="#1e3a8a",
+        ).pack(side=tk.LEFT)
+        self.camp_reset_var = tk.StringVar(value="")
+        ttk.Label(camp_top, textvariable=self.camp_reset_var, foreground="#1a4d8f").pack(side=tk.RIGHT)
+
+        camp_cfg_state = self.config.get("camp_official")
+        if not isinstance(camp_cfg_state, dict):
+            camp_cfg_state = {}
+        camp_keys = camp_cfg_state.get("keys")
+        if not isinstance(camp_keys, dict):
+            camp_keys = {}
+        month_now = date.today().strftime("%Y-%m")
+        initial_snapshot = camp_cfg_state.get("snapshot")
+        if not isinstance(initial_snapshot, dict):
+            initial_snapshot = {}
+        initial_month = str(initial_snapshot.get("start_at") or "")[:7] or month_now
+        self.camp_unionid_var = tk.StringVar(value=str(camp_cfg_state.get("unionid") or ""))
+        self.camp_key_var = tk.StringVar(
+            value=str(camp_keys.get(initial_month) or camp_cfg_state.get("key") or "")
+        )
+        self.camp_month_var = tk.StringVar(value=initial_month)
+
+        camp_cfg = ttk.Frame(camp)
+        camp_cfg.pack(fill=tk.X, pady=(0, 4))
+        camp_cfg.columnconfigure(1, weight=1)
+        ttk.Label(camp_cfg, text="账号").grid(row=0, column=0, sticky=tk.W)
+        self.camp_unionid_entry = ttk.Entry(camp_cfg, textvariable=self.camp_unionid_var)
+        self.camp_unionid_entry.grid(row=0, column=1, sticky=tk.EW, padx=(4, 6))
+        self.camp_current_btn = ttk.Button(
+            camp_cfg, text="当前账号", width=8, command=self._camp_use_current_clicked,
+        )
+        self.camp_current_btn.grid(row=0, column=2, sticky=tk.E, padx=(0, 4))
+        self.camp_load_btn = ttk.Button(
+            camp_cfg, text="读取", width=6, command=self._camp_load_clicked,
+        )
+        self.camp_load_btn.grid(row=0, column=3, rowspan=2, sticky=tk.NS)
+        ttk.Label(camp_cfg, text="活动 key").grid(row=1, column=0, sticky=tk.W, pady=(3, 0))
+        key_row = ttk.Frame(camp_cfg)
+        key_row.grid(row=1, column=1, sticky=tk.EW, padx=(4, 6), pady=(3, 0))
+        self.camp_key_entry = ttk.Entry(key_row, textvariable=self.camp_key_var, width=12)
+        self.camp_key_entry.pack(side=tk.LEFT)
+        self.camp_month_box = ttk.Combobox(
+            key_row, textvariable=self.camp_month_var, state="readonly", width=9,
+            values=sorted(set(camp_keys) | {initial_month}),
+        )
+        self.camp_month_box.pack(side=tk.LEFT, padx=(8, 0))
+        self.camp_month_box.bind(
+            "<<ComboboxSelected>>", lambda _event: self._camp_month_selected(),
+        )
+        self.camp_auto_btn = ttk.Button(
+            key_row, text="自动", width=5, command=self._camp_auto_discover_clicked,
+        )
+        self.camp_auto_btn.pack(side=tk.LEFT, padx=(6, 0))
+        for _entry in (self.camp_unionid_entry, self.camp_key_entry):
+            _entry.bind("<Return>", lambda _event: self._camp_load_clicked())
+
+        self.camp_title_var = tk.StringVar(value="")
+        ttk.Label(
+            camp, textvariable=self.camp_title_var, foreground="#1f2937",
+            wraplength=440, justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+        self.camp_status_var = tk.StringVar(value="")
+        ttk.Label(
+            camp, textvariable=self.camp_status_var, foreground="#1a4d8f",
+            wraplength=440, justify=tk.LEFT,
+        ).pack(anchor=tk.W)
+        self.camp_hint_var = tk.StringVar(value="")
+        ttk.Label(
+            camp, textvariable=self.camp_hint_var, foreground="#7a5b00",
+            wraplength=440, justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 4))
+
+        camp_page = ttk.Frame(camp)
+        camp_page.pack(fill=tk.BOTH, expand=True)
+        self.camp_canvas = tk.Canvas(
+            camp_page, width=420, height=430, highlightthickness=0, bd=0,
+            background="#2f6b2f",
+        )
+        camp_vsb = ttk.Scrollbar(
+            camp_page, orient=tk.VERTICAL, command=self.camp_canvas.yview,
+        )
+        self.camp_canvas.configure(yscrollcommand=camp_vsb.set)
+        self.camp_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        camp_vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.camp_canvas.bind("<MouseWheel>", self._camp_on_wheel)
+        self._camp_images: Dict[str, Any] = {}
+        self._camp_events: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._camp_busy = False
+        self._camp_loaded_once = False
+        self._camp_hint_text = ""
+        snapshot = camp_cfg_state.get("snapshot")
+        self._camp_snapshot: Dict[str, Any] = snapshot if isinstance(snapshot, dict) else {}
+        self._camp_build_page()
+        self._camp_last_day = date.today().isoformat()
+        self._camp_refresh()
+        self.root.after(1000, self._camp_tick)
+        self._play_panels["camp"] = camp
+
+        # ---- 公会情报（内嵌）----
+        guild = ttk.LabelFrame(content, text="公会情报", padding=8)
+        self._build_guild_panel(guild)
+        self._play_panels["guild"] = guild
+
+        # 进页面先显示跳一跳
         self._play_select("plank")
 
     def _play_select(self, key: str) -> None:
@@ -2431,11 +2450,19 @@ class AppUI:
                     bg="#eef2ff", fg="#1e3a8a",
                     activebackground="#dbeafe", activeforeground="#1e3a8a",
                 )
-        if key == "plank" and not self.assist.running:
+        if key in ("plank", "guild") and not self.assist.running:
             try:
                 self.start_assist()
             except Exception:  # noqa: BLE001
                 pass
+        if key == "camp":
+            try:
+                self.root.after_idle(lambda: self.camp_canvas.yview_moveto(0.24))
+            except tk.TclError:
+                pass
+            if not getattr(self, "_camp_loaded_once", False):
+                self._camp_loaded_once = True
+                self.root.after(150, self._camp_auto_refresh)
 
     # ------------------------------------------------------------ 跳一跳
 
@@ -2586,6 +2613,707 @@ class AppUI:
         except tk.TclError:
             pass
 
+    # ------------------------------------------------------------ 百炼营地（官方接口）
+
+    @staticmethod
+    def _camp_to_int(value: Any):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _camp_calendar_signed(client: CampOfficial):
+        """返回今天是否已签到；日历读取失败时返回 None，页面显示“状态未知”。"""
+        try:
+            calendar = client.sign_calendar()
+        except CampOfficialError:
+            return None
+        if not isinstance(calendar, dict) or calendar.get("code") not in (0, "0"):
+            return None
+        calendar_data = calendar.get("data")
+        if not isinstance(calendar_data, dict):
+            return None
+        calendar_list = calendar_data.get("calendar_list") or []
+        today = date.today().isoformat()
+        return any(
+            str(item.get("date") or "")[:10] == today
+            for item in calendar_list
+            if isinstance(item, dict)
+        )
+
+    def _camp_cfg_state(self) -> Dict[str, Any]:
+        data = self.config.get("camp_official")
+        if not isinstance(data, dict):
+            data = {}
+            self.config["camp_official"] = data
+        keys = data.get("keys")
+        if not isinstance(keys, dict):
+            keys = {}
+            data["keys"] = keys
+        return data
+
+    def _camp_credentials(self):
+        unionid = self.camp_unionid_var.get().strip()
+        key = self.camp_key_var.get().strip()
+        return unionid, key
+
+    def _camp_save_credentials(self) -> None:
+        unionid, key = self._camp_credentials()
+        data = self._camp_cfg_state()
+        data["unionid"] = unionid
+        data["key"] = key
+        self._save_config_async()
+
+    @staticmethod
+    def _camp_unionid_js() -> str:
+        """从当前游戏登录态里取微信 unionid；不弹二维码，直接用游戏已经登录的身份。"""
+        return (
+            "JSON.stringify((function(){try{"
+            "var info=(window.FNSdk&&window.FNSdk.loginInfo)||{};"
+            "var cache=(window.AladinSDK&&typeof window.AladinSDK.loginCache==='object')"
+            "?window.AladinSDK.loginCache:{};"
+            "var list=[info.union_id,info.mini_unionid,info.unionid,"
+            "cache.union_id,cache.mini_unionid,cache.unionid];"
+            "var pick='';"
+            "for(var i=0;i<list.length;i++){if(typeof list[i]==='string'&&list[i]){pick=list[i];break}}"
+            "return {unionId:pick,openId:info.openid||info.mini_openid||'',"
+            "nickname:info.nickname||'',appId:info.mini_appid||''};"
+            "}catch(e){return {error:String((e&&e.message)||e)}}})())"
+        )
+
+    def _camp_use_current_clicked(self) -> None:
+        """读取当前游戏账号的 unionid，成功后自动去官方社区页找当月活动 key。"""
+        if getattr(self, "_camp_busy", False):
+            return
+        self._camp_busy = True
+        self._camp_set_loading(True)
+        self._camp_hint_text = "正在读取当前游戏账号…"
+        self._camp_refresh_hint()
+        if not self.assist.running:
+            try:
+                self.start_assist()
+            except Exception:  # noqa: BLE001
+                pass
+        expr = self._camp_unionid_js()
+
+        def work() -> None:
+            event: Dict[str, Any] = {"kind": "unionid", "ok": False}
+            last_error = ""
+            for _ in range(20):
+                try:
+                    raw = self.assist.bridge.eval_js(expr)
+                    data = json.loads(raw or "{}")
+                    unionid = str(data.get("unionId") or "").strip()
+                    if unionid:
+                        event.update(
+                            ok=True,
+                            unionid=unionid,
+                            openid=str(data.get("openId") or ""),
+                            nickname=str(data.get("nickname") or ""),
+                            app_id=str(data.get("appId") or ""),
+                        )
+                        break
+                    last_error = str(data.get("error") or "当前页面没有登录 unionid")
+                except Exception as exc:  # noqa: BLE001
+                    last_error = str(exc)
+                time.sleep(0.3)
+            if not event.get("ok"):
+                event["error"] = last_error or "没有读到当前游戏账号，请先进入游戏主界面后重试"
+            self._camp_events.put(event)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _camp_set_loading(self, loading: bool) -> None:
+        for name in ("camp_load_btn", "camp_auto_btn", "camp_current_btn"):
+            button = getattr(self, name, None)
+            if button is None:
+                continue
+            try:
+                button.configure(state=tk.DISABLED if loading else tk.NORMAL)
+                if name == "camp_load_btn":
+                    button.configure(text="读取中" if loading else "读取")
+            except tk.TclError:
+                pass
+
+    def _camp_refresh_hint(self) -> None:
+        try:
+            self.camp_hint_var.set(
+                self._camp_hint_text
+                or "数据来自官方接口；点「当前账号」可直接复用游戏登录的微信身份，"
+                "没有当月 key 时会自动从官方社区页获取。签到/抽奖会消耗账号次数。"
+            )
+        except tk.TclError:
+            pass
+
+    def _camp_saved_key(self, month: str) -> str:
+        data = self._camp_cfg_state()
+        keys = data.get("keys") or {}
+        if not isinstance(keys, dict):
+            return ""
+        return str(keys.get(month) or "").strip()
+
+    def _camp_auto_refresh(self) -> None:
+        """进入营地或跨月时：有当月 key 就读取，没有就自动去官方社区页找。"""
+        month = date.today().strftime("%Y-%m")
+        key = self._camp_saved_key(month)
+        if key:
+            self.camp_key_var.set(key)
+            self._camp_fetch_async()
+            return
+        self._camp_auto_discover_async()
+
+    def _camp_auto_discover_clicked(self) -> None:
+        unionid, _key = self._camp_credentials()
+        if not unionid:
+            # 没填账号时先尝试读当前游戏登录态，读到了再自动找 key。
+            self._camp_use_current_clicked()
+            return
+        self._camp_auto_discover_async(manual=True)
+
+    def _camp_auto_discover_async(self, manual: bool = False) -> None:
+        if getattr(self, "_camp_busy", False):
+            return
+        unionid, _key = self._camp_credentials()
+        if not unionid:
+            self._camp_hint_text = "请先填写 unionid，才能自动获取活动 key。"
+            self._camp_refresh_hint()
+            return
+        data = self._camp_cfg_state()
+        data["unionid"] = unionid
+        self._save_config_async()
+        self._camp_busy = True
+        self._camp_set_loading(True)
+        self._camp_hint_text = "正在从官方社区页自动获取活动 key…"
+        self._camp_refresh_hint()
+
+        def work() -> None:
+            event: Dict[str, Any] = {
+                "kind": "discover", "ok": False, "unionid": unionid,
+                "manual": bool(manual),
+            }
+            try:
+                client = CampOfficial(unionid, "")
+                found = client.discover_activity_keys()
+                if not found:
+                    raise CampOfficialError("官方社区页没有找到活动入口")
+                items = []
+                errors = []
+                for item in found:
+                    key = str(item.get("key") or "").strip()
+                    if not key:
+                        continue
+                    try:
+                        info = parse_conf(
+                            CampOfficial(unionid, key).fetch_conf()
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append("%s：%s" % (key, exc))
+                        continue
+                    if not info.get("id") or not str(info.get("start_at") or "").strip():
+                        errors.append("%s：不是可用的福利活动配置" % key)
+                        continue
+                    items.append({
+                        "key": key,
+                        "title": str(item.get("title") or ""),
+                        "info": info,
+                    })
+                if not items:
+                    detail = errors[0] if errors else "没有可用的 key"
+                    raise CampOfficialError("读取活动配置失败：%s" % detail)
+                event.update(ok=True, items=items)
+            except Exception as exc:  # noqa: BLE001
+                event["error"] = str(exc)
+            self._camp_events.put(event)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _camp_month_selected(self) -> None:
+        month = self.camp_month_var.get().strip()
+        data = self._camp_cfg_state()
+        key = str((data.get("keys") or {}).get(month) or "")
+        if not key:
+            self._camp_hint_text = "%s 还没有保存 key，请手动填写后点「读取」。" % month
+            self._camp_refresh_hint()
+            return
+        self.camp_key_var.set(key)
+        self._camp_load_clicked()
+
+    def _camp_load_clicked(self) -> None:
+        unionid, key = self._camp_credentials()
+        if not unionid:
+            self._camp_use_current_clicked()
+            return
+        if not key:
+            self._camp_auto_discover_async()
+            return
+        self._camp_save_credentials()
+        self._camp_fetch_async()
+
+    def _camp_fetch_async(self, keep_hint: bool = False) -> None:
+        if getattr(self, "_camp_busy", False):
+            return
+        unionid, key = self._camp_credentials()
+        if not unionid or not key:
+            self._camp_hint_text = "请先填写 unionid 和当月活动 key。"
+            self._camp_refresh_hint()
+            return
+        self._camp_busy = True
+        self._camp_set_loading(True)
+        if not keep_hint:
+            self._camp_hint_text = "正在连接官方接口读取活动…"
+            self._camp_refresh_hint()
+
+        def work() -> None:
+            event: Dict[str, Any] = {
+                "kind": "refresh", "ok": False, "key": key, "unionid": unionid,
+            }
+            try:
+                client = CampOfficial(unionid, key)
+                info = parse_conf(client.fetch_conf())
+                info["signed_today"] = self._camp_calendar_signed(client)
+                info["fetched_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                event.update(ok=True, info=info)
+            except Exception as exc:  # noqa: BLE001
+                event["error"] = str(exc)
+            self._camp_events.put(event)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def _camp_reply_message(action: str, reply: Dict[str, Any]) -> str:
+        data = reply.get("data") if isinstance(reply, dict) else None
+        candidates = []
+        if isinstance(data, dict):
+            candidates.append(data)
+            if isinstance(data.get("prize"), dict):
+                candidates.append(data["prize"])
+            if isinstance(data.get("reward"), dict):
+                candidates.append(data["reward"])
+        for item in candidates:
+            for name in ("title", "prize_title", "reward_title", "name"):
+                value = item.get(name)
+                if value:
+                    return str(value)
+        return "签到成功" if action == "sign" else "抽奖成功"
+
+    def _camp_action(self, action: str) -> None:
+        if getattr(self, "_camp_busy", False):
+            return
+        unionid, key = self._camp_credentials()
+        if not unionid or not key:
+            self._camp_hint_text = "请先读取官方活动，再操作。"
+            self._camp_refresh_hint()
+            return
+        info = self._camp_snapshot if isinstance(self._camp_snapshot, dict) else {}
+        label = "签到" if action == "sign" else "抽奖"
+        remaining = self._camp_to_int(info.get("lottery_remaining"))
+        if action == "sign" and info.get("signed_today") is True:
+            messagebox.showinfo(
+                "百炼营地", "官方签到记录显示今天已经签到过了。", parent=self.root,
+            )
+            return
+        if action == "lottery" and remaining is not None and remaining <= 0:
+            messagebox.showinfo(
+                "百炼营地", "官方显示今日抽奖次数已经用完。", parent=self.root,
+            )
+            return
+        detail = ""
+        if action == "lottery" and remaining is not None:
+            detail = "\n官方显示当前剩余 %d 次。" % remaining
+        if not messagebox.askyesno(
+            "百炼营地",
+            "确定现在用官方接口%s吗？%s\n操作会立即生效，无法撤销。" % (label, detail),
+            parent=self.root,
+        ):
+            return
+        self._camp_busy = True
+        self._camp_set_loading(True)
+        self._camp_hint_text = "正在通过官方接口%s…" % label
+        self._camp_refresh_hint()
+
+        def work() -> None:
+            event: Dict[str, Any] = {
+                "kind": "action", "action": action, "ok": False,
+                "key": key, "unionid": unionid,
+            }
+            try:
+                client = CampOfficial(unionid, key)
+                reply = client.sign() if action == "sign" else client.lottery()
+                if not isinstance(reply, dict) or reply.get("code") not in (0, "0"):
+                    message = reply.get("msg") if isinstance(reply, dict) else ""
+                    raise CampOfficialError(str(message or "官方接口返回失败"))
+                event["reply"] = reply
+                info = parse_conf(client.fetch_conf())
+                info["signed_today"] = self._camp_calendar_signed(client)
+                info["fetched_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                event.update(ok=True, info=info)
+            except Exception as exc:  # noqa: BLE001
+                event["error"] = str(exc)
+            self._camp_events.put(event)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _camp_drain_events(self) -> None:
+        while True:
+            try:
+                event = self._camp_events.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                self._camp_handle_event(event)
+            except Exception as exc:  # noqa: BLE001
+                self._camp_busy = False
+                self._camp_set_loading(False)
+                self._camp_hint_text = "处理官方返回失败：%s" % exc
+                self._camp_refresh_hint()
+
+    def _camp_handle_event(self, event: Dict[str, Any]) -> None:
+        self._camp_busy = False
+        self._camp_set_loading(False)
+        kind = str(event.get("kind") or "")
+        action = str(event.get("action") or "")
+        if kind == "unionid":
+            if not event.get("ok"):
+                self._camp_hint_text = "读取当前游戏账号失败：%s" % (
+                    event.get("error") or "请先进入游戏主界面"
+                )
+                self._camp_refresh_hint()
+                messagebox.showwarning(
+                    "百炼营地", self._camp_hint_text, parent=self.root,
+                )
+                return
+            unionid = str(event.get("unionid") or "").strip()
+            self.camp_unionid_var.set(unionid)
+            data = self._camp_cfg_state()
+            data["unionid"] = unionid
+            self._save_config_async()
+            hint = "已读取当前游戏账号"
+            if event.get("nickname"):
+                hint += "（%s）" % event.get("nickname")
+            self._camp_hint_text = hint + "，正在获取活动 key…"
+            self._camp_refresh_hint()
+            self._camp_auto_discover_async(manual=True)
+            return
+        if kind == "discover":
+            self._camp_apply_discovery(event)
+            return
+        if not event.get("ok"):
+            label = "签到" if action == "sign" else ("抽奖" if action == "lottery" else "读取")
+            self._camp_hint_text = "%s失败：%s" % (label, event.get("error") or "未知错误")
+            self._camp_refresh_hint()
+            if kind == "action":
+                messagebox.showwarning(
+                    "百炼营地", self._camp_hint_text, parent=self.root,
+                )
+            return
+
+        info = event.get("info") or {}
+        key = str(event.get("key") or "")
+        month = str(info.get("start_at") or "")[:7] or date.today().strftime("%Y-%m")
+        data = self._camp_cfg_state()
+        data["unionid"] = str(event.get("unionid") or data.get("unionid") or "")
+        data["key"] = key
+        if key:
+            data.setdefault("keys", {})[month] = key
+        try:
+            self.camp_month_box.configure(values=sorted(data["keys"].keys()))
+        except tk.TclError:
+            pass
+        # 只缓存页面要用的字段，避免把整份活动奖励明细都写进 config.json
+        data["snapshot"] = {
+            "id": info.get("id"),
+            "title": info.get("title"),
+            "start_at": info.get("start_at"),
+            "end_at": info.get("end_at"),
+            "lottery_remaining": info.get("lottery_remaining"),
+            "sign_count": info.get("sign_count"),
+            "signed_today": info.get("signed_today"),
+            "fetched_at": info.get("fetched_at"),
+        }
+        self._camp_snapshot = data["snapshot"]
+        self._save_config_async()
+        self._camp_refresh()
+        if kind == "action":
+            reward = self._camp_reply_message(action, event.get("reply") or {})
+            self._camp_hint_text = "官方%s完成：%s" % (
+                "签到" if action == "sign" else "抽奖", reward,
+            )
+            self._camp_refresh_hint()
+            messagebox.showinfo("百炼营地", self._camp_hint_text, parent=self.root)
+        else:
+            self._camp_hint_text = "已读取官方数据（%s）。" % (
+                info.get("fetched_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            )
+            self._camp_refresh_hint()
+
+    def _camp_apply_discovery(self, event: Dict[str, Any]) -> None:
+        manual = bool(event.get("manual"))
+        if not event.get("ok"):
+            self._camp_hint_text = "自动获取 key 失败：%s" % (
+                event.get("error") or "未知错误"
+            )
+            self._camp_refresh_hint()
+            if manual:
+                messagebox.showwarning(
+                    "百炼营地", self._camp_hint_text, parent=self.root,
+                )
+            return
+
+        items = event.get("items") or []
+        data = self._camp_cfg_state()
+        keys = data.setdefault("keys", {})
+        current = date.today().strftime("%Y-%m")
+        with_month = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "").strip()
+            if not key:
+                continue
+            info = item.get("info") or {}
+            month = str(info.get("start_at") or "")[:7]
+            if month:
+                keys[month] = key
+            with_month.append((month, item))
+        try:
+            self.camp_month_box.configure(values=sorted(keys.keys()))
+        except tk.TclError:
+            pass
+
+        selected = None
+        for month, item in with_month:
+            if month == current:
+                selected = item
+                break
+        if selected is None and with_month:
+            selected = max(with_month, key=lambda pair: pair[0])[1]
+        if selected is None:
+            self._camp_hint_text = "官方社区页没有找到活动 key，请手动填写。"
+            self._camp_refresh_hint()
+            return
+
+        info = selected.get("info") or {}
+        month = str(info.get("start_at") or "")[:7] or current
+        key = str(selected.get("key") or "").strip()
+        data["unionid"] = str(event.get("unionid") or data.get("unionid") or "")
+        data["key"] = key
+        self.camp_key_var.set(key)
+        self.camp_month_var.set(month)
+        self._save_config_async()
+        if month == current:
+            self._camp_hint_text = "已自动获取 %s 的 key：%s" % (month, key)
+        else:
+            self._camp_hint_text = (
+                "当前月还没挂出活动，已载入最近月份 %s 的 key：%s"
+                % (month, key)
+            )
+        self._camp_refresh_hint()
+        self._camp_fetch_async(keep_hint=True)
+
+    def _camp_canvas_text(self, x, y, text, size=9, fill="#ffffff", anchor="center",
+                          justify="center", width=None):
+        font = ("Microsoft YaHei UI", size, "bold")
+        shadow = self.camp_canvas.create_text(
+            x + 1, y + 1, text=text, fill="#1b3a1b", font=font, anchor=anchor,
+            justify=justify, width=width,
+        )
+        main = self.camp_canvas.create_text(
+            x, y, text=text, fill=fill, font=font, anchor=anchor,
+            justify=justify, width=width,
+        )
+        return shadow, main
+
+    def _camp_bind_click(self, item, command) -> None:
+        canvas = self.camp_canvas
+        canvas.tag_bind(item, "<Button-1>", lambda _event: command())
+        canvas.tag_bind(item, "<Enter>", lambda _event: canvas.configure(cursor="hand2"))
+        canvas.tag_bind(item, "<Leave>", lambda _event: canvas.configure(cursor=""))
+
+    def _camp_on_wheel(self, event) -> None:
+        try:
+            step = -1 if event.delta > 0 else 1
+            self.camp_canvas.yview_scroll(step * 3, "units")
+        except tk.TclError:
+            pass
+
+    def _camp_build_page(self) -> None:
+        """用参考页面的原素材拼出百炼营地页面。"""
+        try:
+            from PIL import Image, ImageTk
+        except Exception:  # noqa: BLE001
+            return
+        canvas = self.camp_canvas
+        width = 420
+        scale = width / 750.0
+        height = int(2250 * scale)
+
+        def load(name, size):
+            path = os.path.join(self.ASSET_DIR, "camp", name)
+            try:
+                image = Image.open(path).convert("RGBA")
+            except Exception:  # noqa: BLE001
+                return None
+            if isinstance(size, int):
+                size = (size, size)
+            try:
+                image = image.resize(size, Image.LANCZOS)
+            except Exception:  # noqa: BLE001
+                return None
+            photo = ImageTk.PhotoImage(image)
+            self._camp_images[name] = photo
+            return photo
+
+        bg_path = os.path.join(self.ASSET_DIR, "camp", "bg.jpg")
+        try:
+            bg = Image.open(bg_path).convert("RGB").crop((0, 0, 750, 2250))
+            bg = bg.resize((width, height), Image.LANCZOS)
+            self._camp_images["bg"] = ImageTk.PhotoImage(bg)
+            canvas.create_image(0, 0, anchor="nw", image=self._camp_images["bg"])
+        except Exception:  # noqa: BLE001
+            canvas.configure(background="#2f6b2f")
+        canvas.configure(scrollregion=(0, 0, width, height))
+
+        rewards = [
+            "reward_hero.png", "reward_gold.png", "reward_green.png", "reward_ticket.png",
+            "reward_stone.png", "reward_ore.png", "reward_star.png", "reward_awaken.png",
+        ]
+        card = 70
+        gap = 8
+        total_w = 4 * card + 3 * gap
+        x0 = (width - total_w) // 2
+        y0 = 338
+        for index, name in enumerate(rewards):
+            photo = load(name, card)
+            if photo is None:
+                continue
+            row, col = divmod(index, 4)
+            x = x0 + col * (card + gap)
+            y = y0 + row * (card + gap + 2)
+            canvas.create_image(x, y, anchor="nw", image=photo)
+
+        self._camp_draw_info = self._camp_canvas_text(
+            width // 2, 515, "剩余抽奖 — 次", size=10, anchor="s",
+        )
+        draw_photo = load("btn_draw.png", 95)
+        if draw_photo is not None:
+            item = canvas.create_image((width - 95) // 2, 528, anchor="nw", image=draw_photo)
+            self._camp_bind_click(item, self._camp_mark_draw)
+
+        self._camp_sign_info = self._camp_canvas_text(
+            width // 2, 868, "签到状态未知", size=9, anchor="s",
+        )
+        sign_names = ["sign_3.png", "sign_10.png", "sign_20.png"]
+        sign_labels = ["3天", "10天", "20天"]
+        sign_size = 56
+        sign_gap = 18
+        total_sign = 3 * sign_size + 2 * sign_gap
+        sx0 = (width - total_sign) // 2
+        sy = 770
+        for index, (name, label) in enumerate(zip(sign_names, sign_labels)):
+            photo = load(name, sign_size)
+            if photo is None:
+                continue
+            x = sx0 + index * (sign_size + sign_gap)
+            canvas.create_image(x, sy, anchor="nw", image=photo)
+            self._camp_canvas_text(x + sign_size // 2, sy - 6, label, size=8, anchor="s")
+        sign_photo = load("btn_sign.png", (210, 54))
+        if sign_photo is not None:
+            item = canvas.create_image((width - 210) // 2, 885, anchor="nw", image=sign_photo)
+            self._camp_bind_click(item, self._camp_mark_sign)
+
+        rules = (
+            "1、抽奖次数以官方页面显示为准，每日 00:00 刷新。\n"
+            "2、累计签到 3/10/20 天可领进度奖励。\n"
+            "3、每月一期，过期未抽/未领不补发。\n"
+            "小程序：#小程序://百炼营地/0dCcnuoapFXIIPt"
+        )
+        self._camp_canvas_text(
+            width // 2, 955, rules, size=8, anchor="n", justify="center", width=390,
+        )
+
+    def _camp_refresh(self) -> None:
+        info = self._camp_snapshot if isinstance(self._camp_snapshot, dict) else {}
+        if not info:
+            self.camp_title_var.set("官方活动：尚未读取")
+            self.camp_status_var.set("填写账号和当月活动 key 后点「读取」。")
+            self.camp_month_var.set(date.today().strftime("%Y-%m"))
+            draw_text = "剩余抽奖 — 次"
+            sign_text = "签到状态未知"
+        else:
+            title = str(info.get("title") or "百炼营地")
+            start = str(info.get("start_at") or "")
+            end = str(info.get("end_at") or "")
+            period = ""
+            if start or end:
+                period = "  %s ~ %s" % (start[:16], end[:16])
+            self.camp_title_var.set("官方活动：%s%s" % (title, period))
+            remaining = self._camp_to_int(info.get("lottery_remaining"))
+            sign_count = self._camp_to_int(info.get("sign_count"))
+            signed = info.get("signed_today")
+            self.camp_status_var.set(
+                "剩余抽奖 %s 次 · 累计签到 %s 天 · %s" % (
+                    "?" if remaining is None else remaining,
+                    "?" if sign_count is None else sign_count,
+                    "今日已签到" if signed is True else (
+                        "今日未签到" if signed is False else "签到状态未知"
+                    ),
+                )
+            )
+            month = str(info.get("start_at") or "")[:7]
+            self.camp_month_var.set(month or date.today().strftime("%Y-%m"))
+            if remaining is None:
+                draw_text = "剩余抽奖 — 次"
+            elif remaining <= 0:
+                draw_text = "抽奖次数已用完"
+            else:
+                draw_text = "剩余抽奖 %d 次" % remaining
+            sign_text = "今日已签到" if signed is True else (
+                "今日未签到" if signed is False else "签到状态未知"
+            )
+        for item in getattr(self, "_camp_draw_info", ()):
+            try:
+                self.camp_canvas.itemconfigure(item, text=draw_text)
+            except tk.TclError:
+                pass
+        for item in getattr(self, "_camp_sign_info", ()):
+            try:
+                self.camp_canvas.itemconfigure(item, text=sign_text)
+            except tk.TclError:
+                pass
+        self._camp_refresh_hint()
+
+    def _camp_tick(self) -> None:
+        try:
+            self._camp_drain_events()
+            now = datetime.now()
+            tomorrow = (now + timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0,
+            )
+            left = max(0, int((tomorrow - now).total_seconds()))
+            hours, rem = divmod(left, 3600)
+            minutes, seconds = divmod(rem, 60)
+            self.camp_reset_var.set(
+                "距 00:00 刷新：%02d:%02d:%02d" % (hours, minutes, seconds)
+            )
+            today = now.date().isoformat()
+            if getattr(self, "_camp_last_day", "") != today:
+                self._camp_last_day = today
+                if isinstance(self._camp_snapshot, dict):
+                    self._camp_snapshot["signed_today"] = None
+                self._camp_refresh()
+                if getattr(self, "_camp_loaded_once", False):
+                    self._camp_auto_refresh()
+            self.root.after(1000, self._camp_tick)
+        except tk.TclError:
+            pass
+
+    def _camp_mark_draw(self) -> None:
+        self._camp_action("lottery")
+
+    def _camp_mark_sign(self) -> None:
+        self._camp_action("sign")
+
     def _slot_label(self, index: int) -> str:
         if 0 <= index < len(self.cmd_slots):
             return slot_label(self.cmd_slots[index], index)
@@ -2635,6 +3363,7 @@ class AppUI:
         self._cmd_step_line = 1
 
     def _load_slot_into_editor(self) -> None:
+        self._convert_pending = None
         content = str(self.cmd_slots[self._cmd_slot_index].get("content") or "")
         self._set_editor_content(content)
         self._cmd_preset_loaded = False
@@ -2648,12 +3377,98 @@ class AppUI:
             pass
 
     def _save_slot_clicked(self) -> None:
+        if getattr(self, "_convert_pending", None):
+            self._save_converted_as()
+            return
         self._save_current_slot_into_memory()
         self._persist_slots()
         self.cmd_status.set("已保存：%s" % self._slot_label(self._cmd_slot_index))
 
+    def _ask_convert_save_target(self, default_title: str):
+        labels = [self._slot_label(i) for i in range(SLOT_COUNT)]
+        default_index = self._cmd_slot_index
+        for i in range(SLOT_COUNT):
+            if i == self._cmd_slot_index:
+                continue
+            if not str(self.cmd_slots[i].get("content") or "").strip():
+                default_index = i
+                break
+        dialog = tk.Toplevel(self.root)
+        dialog.title("保存坐标版")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(frame, text="保存到槽位").grid(row=0, column=0, sticky=tk.W, pady=4)
+        slot_var = tk.StringVar(value=labels[default_index])
+        combo = ttk.Combobox(
+            frame, textvariable=slot_var, values=labels, state="readonly", width=42
+        )
+        combo.grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Label(frame, text="脚本名称").grid(row=1, column=0, sticky=tk.W, pady=4)
+        name_var = tk.StringVar(value=default_title)
+        entry = ttk.Entry(frame, textvariable=name_var, width=44)
+        entry.grid(row=1, column=1, sticky="ew", pady=4)
+        result = {"value": None}
+
+        def on_ok() -> None:
+            try:
+                index = labels.index(slot_var.get())
+            except ValueError:
+                index = default_index
+            name = name_var.get().strip() or default_title or "坐标版"
+            result["value"] = (index, name)
+            dialog.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=2, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(buttons, text="保存", command=on_ok).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side=tk.RIGHT)
+        entry.focus_set()
+        try:
+            entry.selection_range(0, tk.END)
+        except tk.TclError:
+            entry.icursor(tk.END)
+        self.root.wait_window(dialog)
+        return result["value"]
+
+    def _save_converted_as(self) -> None:
+        pending = getattr(self, "_convert_pending", None)
+        if not pending:
+            return
+        target = self._ask_convert_save_target(
+            str(pending.get("title") or "坐标版")
+        )
+        if not target:
+            return
+        index, name = target
+        if index == self._cmd_slot_index:
+            if not messagebox.askyesno(
+                "覆盖原脚本",
+                "你选择了原来的槽位，会覆盖原脚本，确定吗？",
+                parent=self.root,
+            ):
+                return
+        elif str(self.cmd_slots[index].get("content") or "").strip():
+            if not messagebox.askyesno(
+                "覆盖槽位",
+                "槽位 %d 已有脚本，覆盖吗？" % (index + 1),
+                parent=self.root,
+            ):
+                return
+        set_slot(self.cmd_slots, index, self.cmd_text.get("1.0", "end-1c"), title=name)
+        self._cmd_slot_index = index
+        self._load_slot_into_editor()
+        self._persist_slots()
+        self._convert_pending = None
+        self.cmd_status.set("已保存为 %s" % self._slot_label(index))
+
     def _new_slot_clicked(self) -> None:
         if self.instruction_runner.running or self._cmd_recorder.recording:
+            return
+        if getattr(self, "_convert_pending", None):
+            messagebox.showinfo("新建脚本", "先点「保存」把坐标版存到槽位")
             return
         if not self._cmd_preset_loaded:
             self._save_current_slot_into_memory()
@@ -2707,6 +3522,9 @@ class AppUI:
 
     def _clear_slot_clicked(self) -> None:
         if self.instruction_runner.running or self._cmd_recorder.recording:
+            return
+        if getattr(self, "_convert_pending", None):
+            messagebox.showinfo("清空槽位", "先点「保存」把坐标版存到槽位")
             return
         if not messagebox.askyesno("清空槽位", "清空 %s？" % self._slot_label(self._cmd_slot_index)):
             return
@@ -2951,6 +3769,74 @@ class AppUI:
         except tk.TclError:
             pass
 
+    def run_and_convert(self) -> None:
+        """运行当前脚本，并把采集点录下来转成坐标版。"""
+        if self.instruction_runner.running:
+            messagebox.showinfo("运行命令", "先停止当前运行")
+            return
+        if self._cmd_recorder.recording:
+            messagebox.showinfo("运行命令", "先停止录制")
+            return
+        self._convert_mode = True
+        self._convert_source = format_content(self.cmd_text.get("1.0", "end-1c"))
+        self.instruction_runner.record_coords = True
+        try:
+            self.run_instruction()
+        finally:
+            if not self.instruction_runner.running:
+                self._convert_mode = False
+                self.instruction_runner.record_coords = False
+
+    def _finish_convert(self) -> None:
+        self._convert_mode = False
+        self.instruction_runner.record_coords = False
+        records = list(getattr(self.instruction_runner, "recorded_coords", []) or [])
+        source = str(getattr(self, "_convert_source", "") or "")
+        if not records:
+            collect_steps = 0
+            for line in source.splitlines():
+                text = line.strip()
+                if (
+                    text.startswith("采集(")
+                    or text.startswith("采集（")
+                    or text.startswith("等待(")
+                    or text.startswith("等待（")
+                ):
+                    collect_steps += 1
+            if collect_steps:
+                self.cmd_status.set(
+                    "脚本有 %d 个采集/等待步骤，但运行没执行到（可能中途停止，或传送/移动报错）"
+                    % collect_steps
+                )
+            else:
+                self.cmd_status.set("这个脚本里没有 采集/等待 行，无法转坐标")
+            return
+        try:
+            new_content = convert_to_coords(source, records)
+        except Exception as exc:  # noqa: BLE001
+            self.cmd_status.set("转换失败：%s" % exc)
+            return
+        if not new_content:
+            self.cmd_status.set("转换失败：脚本为空")
+            return
+        try:
+            self.cmd_text.delete("1.0", tk.END)
+            self.cmd_text.insert("1.0", new_content)
+            self._cmd_text_guard_until = time.monotonic() + 0.5
+        except tk.TclError:
+            return
+        title = script_title(source) or str(
+            self.cmd_slots[self._cmd_slot_index].get("title") or ""
+        )
+        title = (title or "坐标版").strip()
+        if not title.endswith("（坐标版）"):
+            title += "（坐标版）"
+        self._convert_pending = {"content": new_content, "title": title}
+        self.cmd_status.set(
+            "已转成坐标版（记录 %d 个点），点「保存」选择槽位和名称"
+            % len(records)
+        )
+
     def run_instruction(self) -> None:
         if self._cmd_recorder.recording:
             messagebox.showinfo("运行命令", "先停止录制")
@@ -2958,8 +3844,9 @@ class AppUI:
         if self.instruction_runner.running:
             self.cmd_status.set("上一条还在跑，先点「停止」")
             return
-        self._save_current_slot_into_memory()
-        self._persist_slots()
+        if not getattr(self, "_convert_pending", None):
+            self._save_current_slot_into_memory()
+            self._persist_slots()
         content = format_content(self.cmd_text.get("1.0", "end-1c"))
         if not content:
             messagebox.showinfo("运行命令", "先写点指令再运行")
@@ -2996,6 +3883,9 @@ class AppUI:
         self._cmd_step_line = 1
         self._cmd_running_slot = self._cmd_slot_index + 1
         slots = self._cmd_slot_map()
+        self.instruction_runner.record_coords = bool(
+            getattr(self, "_convert_mode", False)
+        )
         try:
             self.instruction_runner.start(
                 script_title(content) or "槽位%d" % (self._cmd_slot_index + 1),
@@ -3032,9 +3922,12 @@ class AppUI:
         self._cmd_events.put(("step", index, total, text))
 
     def _instruction_log(self, text: str) -> None:
-        """运行器日志：同时写队列（状态条显示传送/采集等细节）。"""
-        self.append_log(text)
-        self._cmd_events.put(("log", str(text)))
+        """运行命令页的日志框只收坐标结果，其他执行日志只走状态条。"""
+        raw = str(text)
+        line = raw.strip()
+        if line.startswith("瞬移(") or line.startswith("采集坐标("):
+            self._cmd_log_queue.put(line)
+        self._cmd_events.put(("log", raw))
 
     def _on_instruction_finished(self, ok: bool, message: str) -> None:
         self._cmd_events.put(("done", ok, message))
@@ -3074,6 +3967,8 @@ class AppUI:
                     self._set_commands_editable(True)
                     self.cmd_status.set(("✔ " if ok else "■ ") + str(message or ""))
                     self.cmd_text.tag_remove("run", "1.0", tk.END)
+                    if getattr(self, "_convert_mode", False):
+                        self._finish_convert()
             except tk.TclError:
                 pass
         try:
@@ -3149,6 +4044,30 @@ class AppUI:
                 assist["revive_delay"] = max(0.0, min(10.0, float(revive_delay_var.get().strip())))
             except (ValueError, AttributeError, TypeError):
                 pass
+        revive_scan_var = getattr(self, "assist_revive_scan_var", None)
+        if revive_scan_var is not None:
+            try:
+                assist["revive_scan_ms"] = max(30, min(1000, int(round(float(
+                    revive_scan_var.get().strip() or "100"
+                )))))
+            except (ValueError, AttributeError, TypeError):
+                pass
+        revive_memk_var = getattr(self, "assist_revive_memk_var", None)
+        if revive_memk_var is not None:
+            try:
+                assist["revive_memk_ms"] = max(0, min(5000, int(round(float(
+                    revive_memk_var.get().strip() or "800"
+                )))))
+            except (ValueError, AttributeError, TypeError):
+                pass
+        revive_cooldown_var = getattr(self, "assist_revive_cooldown_var", None)
+        if revive_cooldown_var is not None:
+            try:
+                assist["revive_cooldown_ms"] = max(0, min(5000, int(round(float(
+                    revive_cooldown_var.get().strip() or "500"
+                )))))
+            except (ValueError, AttributeError, TypeError):
+                pass
         red_ms_var = getattr(self, "assist_red_ms_var", None)
         if red_ms_var is not None:
             try:
@@ -3175,6 +4094,9 @@ class AppUI:
                 self.assist.set_feature("revive", {
                     "mode": cfg.get("revive_mode") or "tp",
                     "delay": cfg.get("revive_delay") or 0,
+                    "scanMs": cfg.get("revive_scan_ms") or 100,
+                    "memkMs": cfg.get("revive_memk_ms") if cfg.get("revive_memk_ms") is not None else 800,
+                    "cooldownMs": cfg.get("revive_cooldown_ms") if cfg.get("revive_cooldown_ms") is not None else 500,
                 })
             except Exception:  # noqa: BLE001
                 pass
@@ -3192,6 +4114,30 @@ class AppUI:
             except (tk.TclError, ValueError):
                 seconds = 1.0
             self._restore_feature(feature, seconds, btn, status, attempt=0)
+
+        if cfg.get("chest_enabled"):
+            try:
+                self.assist.set_feature("chest", True)
+                self._chest_toggle_pending = time.monotonic() + 1.5
+                chest_var = getattr(self, "assist_chest_var", None)
+                chest_status = getattr(self, "assist_chest_status", None)
+                if chest_var is not None:
+                    chest_var.set(True)
+                if chest_status is not None:
+                    chest_status.set("正在恢复上次的开启状态…")
+            except Exception:  # noqa: BLE001
+                pass
+        if cfg.get("fog_enabled"):
+            try:
+                self.assist.set_feature("fog", True)
+                fog_btn = getattr(self, "assist_fog_btn", None)
+                fog_status = getattr(self, "assist_fog_status", None)
+                if fog_btn is not None:
+                    fog_btn.configure(text="恢复迷雾")
+                if fog_status is not None:
+                    fog_status.set("正在恢复上次的解锁状态…")
+            except Exception:  # noqa: BLE001
+                pass
 
     def _auto_connect_assist(self) -> None:
         """界面一打开就连上（和参考工具一样，不需要「启动辅助」这一步）。"""
@@ -3325,6 +4271,33 @@ class AppUI:
         self.assist.stop_all()
         self.append_log("已发送：全部关闭")
 
+    def toggle_fog(self) -> None:
+        """解锁/恢复当前地图迷雾：只隐藏 mistLayer，不改服务器探索数据。"""
+        if not self.assist.running:
+            try:
+                self.start_assist()
+            except Exception as exc:  # noqa: BLE001
+                self.assist_fog_status.set("连接失败：%s" % exc)
+                return
+        state = self.assist.state or {}
+        fog = state.get("fog") or {}
+        enabled = not bool(fog.get("enabled"))
+        try:
+            self.assist.set_feature("fog", enabled)
+        except Exception as exc:  # noqa: BLE001
+            self.assist_fog_status.set("失败：%s" % exc)
+            return
+        self.assist_fog_btn.configure(text="恢复迷雾" if enabled else "解锁迷雾")
+        self.assist_fog_status.set("正在解锁…" if enabled else "正在恢复…")
+        try:
+            assist_cfg = normalize_assist(self.config.get("assist"))
+            assist_cfg["fog_enabled"] = enabled
+            self.config["assist"] = assist_cfg
+            self._save_config_async()
+        except Exception:  # noqa: BLE001
+            pass
+        self.append_log("已发送：%s迷雾" % ("解锁" if enabled else "恢复"))
+
     def toggle_assist(self, feature: str) -> None:
         if not self.assist.running:
             self.start_assist()
@@ -3364,6 +4337,29 @@ class AppUI:
                 )
             return
 
+        if feature == "chest":
+            enabled = bool(self.assist_chest_var.get())
+            self._chest_toggle_pending = time.monotonic() + 1.5
+            try:
+                self.assist.set_feature("chest", enabled)
+            except Exception as exc:  # noqa: BLE001
+                self.assist_chest_var.set(not enabled)
+                self.assist_chest_status.set("失败：%s" % exc)
+                return
+            try:
+                assist_cfg = normalize_assist(self.config.get("assist"))
+                assist_cfg["chest_enabled"] = enabled
+                self.config["assist"] = assist_cfg
+                self._save_config_async()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.assist_chest_status.set("正在开启…" if enabled else "正在关闭…")
+            except tk.TclError:
+                pass
+            self.append_log(f"已发送：{'开启' if enabled else '关闭'}自动宝箱")
+            return
+
         if feature == "redPacket":
             try:
                 red_ms = max(10, min(1000, int(self.assist_red_ms_var.get().strip() or "20")))
@@ -3387,6 +4383,31 @@ class AppUI:
                 ("正在开启（%dms）…" % red_ms) if not enabled else "正在关闭…"
             )
         self.append_log(f"已发送：{'关闭' if enabled else '开启'}{label}")
+
+    def toggle_long_range(self) -> None:
+        """实验：临时放大客户端英雄攻击半径；默认关，不持久化，服务端可能校验。"""
+        if not self.assist.running:
+            try:
+                self.start_assist()
+            except Exception as exc:  # noqa: BLE001
+                self.assist_long_status.set("连接失败：%s" % exc)
+                return
+        state = self.assist.state or {}
+        box = state.get("longRange") or {}
+        enabled = not bool(box.get("enabled"))
+        try:
+            self.assist.set_feature("longRange", enabled)
+        except Exception as exc:  # noqa: BLE001
+            self.assist_long_status.set("失败：%s" % exc)
+            return
+        self.assist_long_btn.configure(text="关闭远程攻击" if enabled else "实验：远程攻击")
+        self.assist_long_status.set(
+            "已尝试开启；出现「战斗数据不一致」立刻关闭" if enabled else "正在恢复…"
+        )
+        self.append_log(
+            "已发送：%s实验远程攻击（可能被服务端校验）"
+            % ("开启" if enabled else "关闭")
+        )
 
     def toggle_combat(self, name: str) -> None:
         """倍伤 / 视野 / 冷却：读界面值 → 发指令（0 或 -1 表示关闭）。"""
@@ -3453,17 +4474,78 @@ class AppUI:
         except tk.TclError:
             pass
 
+    def _apply_revive_timing(self, _event=None) -> None:
+        """检测间隔 / MEMK 等待改了之后：存配置；复活正在跑就立即下发新参数。"""
+        scan_var = getattr(self, "assist_revive_scan_var", None)
+        memk_var = getattr(self, "assist_revive_memk_var", None)
+        cooldown_var = getattr(self, "assist_revive_cooldown_var", None)
+        if scan_var is None or memk_var is None:
+            return
+        try:
+            scan_ms = max(30, min(1000, int(round(float(scan_var.get().strip() or "100")))))
+            memk_ms = max(0, min(5000, int(round(float(memk_var.get().strip() or "800")))))
+            cooldown_ms = 500
+            if cooldown_var is not None:
+                cooldown_ms = max(0, min(5000, int(round(float(
+                    cooldown_var.get().strip() or "500"
+                )))))
+        except (ValueError, AttributeError, TypeError):
+            return
+        scan_var.set(str(scan_ms))
+        memk_var.set(str(memk_ms))
+        if cooldown_var is not None:
+            cooldown_var.set(str(cooldown_ms))
+        try:
+            assist_cfg = normalize_assist(self.config.get("assist"))
+            assist_cfg["revive_scan_ms"] = scan_ms
+            assist_cfg["revive_memk_ms"] = memk_ms
+            assist_cfg["revive_cooldown_ms"] = cooldown_ms
+            self.config["assist"] = assist_cfg
+            self._save_config_async()
+        except Exception:  # noqa: BLE001
+            pass
+        revive = (self.assist.state or {}).get("revive") or {}
+        if revive.get("enabled"):
+            self.assist.set_feature("revive", {
+                "mode": revive.get("mode") or "tp",
+                "delay": 0,
+                "scanMs": scan_ms,
+                "memkMs": memk_ms,
+                "cooldownMs": cooldown_ms,
+            })
+            self._revive_flash("已应用")
+
     def toggle_revive_auto(self) -> None:
         """开启/关闭自动复活。"""
         if not self.assist.running:
             self.start_assist()
         revive = (self.assist.state or {}).get("revive") or {}
         enabled = bool(revive.get("enabled"))
+        scan_ms = 100
+        memk_ms = 800
+        cooldown_ms = 500
+        try:
+            scan_var = getattr(self, "assist_revive_scan_var", None)
+            if scan_var is not None:
+                scan_ms = max(30, min(1000, int(round(float(scan_var.get().strip() or "100")))))
+            memk_var = getattr(self, "assist_revive_memk_var", None)
+            if memk_var is not None:
+                memk_ms = max(0, min(5000, int(round(float(memk_var.get().strip() or "800")))))
+            cooldown_var = getattr(self, "assist_revive_cooldown_var", None)
+            if cooldown_var is not None:
+                cooldown_ms = max(0, min(5000, int(round(float(
+                    cooldown_var.get().strip() or "500"
+                )))))
+        except (ValueError, AttributeError, TypeError):
+            pass
         try:
             assist_cfg = normalize_assist(self.config.get("assist"))
             assist_cfg["revive_enabled"] = not enabled
             assist_cfg["revive_mode"] = "tp"
             assist_cfg["revive_delay"] = 0
+            assist_cfg["revive_scan_ms"] = scan_ms
+            assist_cfg["revive_memk_ms"] = memk_ms
+            assist_cfg["revive_cooldown_ms"] = cooldown_ms
             self.config["assist"] = assist_cfg
             self._save_config_async()
         except Exception:  # noqa: BLE001
@@ -3475,7 +4557,13 @@ class AppUI:
             self._revive_flash("关闭成功")
             self.append_log("已发送：关闭自动复活")
             return
-        self.assist.set_feature("revive", {"mode": "tp", "delay": 0})
+        self.assist.set_feature("revive", {
+            "mode": "tp",
+            "delay": 0,
+            "scanMs": scan_ms,
+            "memkMs": memk_ms,
+            "cooldownMs": cooldown_ms,
+        })
         self.assist_revive_btn.configure(text="关闭")
         self._revive_flash("开启成功")
         self.append_log("已发送：开启自动复活")
@@ -3750,12 +4838,15 @@ class AppUI:
 
         mob = state.get("mob") or {}
         boss = state.get("boss") or {}
+        chest = state.get("chest") or {}
+        fog = state.get("fog") or {}
         red = state.get("redPacket") or {}
 
         combat = state.get("combat") or {}
         damage = combat.get("damage") or {}
         vision = combat.get("vision") or {}
         cooldown = combat.get("cooldown") or {}
+        long_range = state.get("longRange") or {}
 
         revive = state.get("revive") or {}
 
@@ -3764,15 +4855,24 @@ class AppUI:
             state=tk.DISABLED if gap else tk.NORMAL,
             text="闪现中…" if blink.get("busy") else "闪现",
         )
-        self.assist_blink_status.set(str(blink.get("reason") or "点「刷新怪物」，选中一只再点「过去」"))
+        self.assist_blink_status.set(str(blink.get("reason") or ""))
 
         for button in (self.assist_mob_btn, self.assist_boss_btn,
                        self.assist_red_btn,
                        self.assist_damage_btn, self.assist_shield_btn,
-                       self.assist_cooldown_btn,
+                       self.assist_cooldown_btn, self.assist_long_btn,
                        self.assist_revive_btn, self.assist_revive_now_btn,
-                       self.assist_clear_stuck_btn):
+                       self.assist_clear_stuck_btn, self.assist_fog_btn):
             button.configure(state=tk.DISABLED if gap else tk.NORMAL)
+        try:
+            self.assist_chest_check.configure(state=tk.DISABLED if gap else tk.NORMAL)
+        except tk.TclError:
+            pass
+        if time.monotonic() >= getattr(self, "_chest_toggle_pending", 0.0):
+            try:
+                self.assist_chest_var.set(bool(chest.get("enabled")))
+            except tk.TclError:
+                pass
 
         self.assist_mob_btn.configure(text="关闭" if mob.get("enabled") else "开启")
         self.assist_boss_btn.configure(text="关闭" if boss.get("enabled") else "开启")
@@ -3785,7 +4885,16 @@ class AppUI:
         self.assist_damage_status.set(str(damage.get("reason") or ("需要版本映射" if gap else "尚未开启")))
         self.assist_shield_status.set(str((combat.get("shield") or {}).get("reason") or ("需要版本映射" if gap else "尚未开启")))
         self.assist_cooldown_status.set(str(cooldown.get("reason") or ("需要版本映射" if gap else "尚未开启")))
+        self.assist_long_btn.configure(
+            text="关闭远程攻击" if long_range.get("enabled") else "实验：远程攻击"
+        )
+        self.assist_long_status.set(
+            str(long_range.get("reason") or "默认关闭；可能被服务器判定战斗数据不一致")
+        )
         self.assist_boss_status.set(str(boss.get("reason") or "待接入"))
+        self.assist_chest_status.set(
+            str(chest.get("reason") or ("需要版本映射" if gap else "尚未开启"))
+        )
         # 只展示一行总状态：异常/重试优先，其次显示已开启的监控项
         alert = ""
         for item in (mob, boss):
@@ -3806,16 +4915,23 @@ class AppUI:
                 if running else "地图刷新：未开启"
             )
         self.assist_map_summary.set(summary)
-        self.assist_red_status.set(str(red.get("reason") or ("需要版本映射" if gap else "尚未开启")))
+        red_reason = str(red.get("reason") or ("需要版本映射" if gap else "尚未开启"))
+        if red.get("failReason"):
+            red_reason = red_reason + " · " + str(red.get("failReason"))
+        self.assist_red_status.set(red_reason)
         if time.monotonic() >= getattr(self, "_revive_btn_pending", 0.0):
             self.assist_revive_btn.configure(
                 text="关闭" if revive.get("enabled") else "快速复活"
             )
+        self.assist_fog_btn.configure(
+            text="恢复迷雾" if fog.get("enabled") else "解锁迷雾"
+        )
+        self.assist_fog_status.set(str(fog.get("reason") or ""))
 
         green, green_gem, gold = self.assist.display_stats()
         self.assist_green_var.set(f"已领 {green} 个红包 · {green_gem} 绿钻")
         build = str(state.get("build") or "")
-        self.assist_gold_var.set(f"BOSS 金币 {gold}" + (f"（版本 {build}）" if build else ""))
+        self.assist_gold_var.set("BOSS 金币 " + str(gold))
 
     def _tick_assist(self) -> None:
         try:
@@ -3945,14 +5061,46 @@ class AppUI:
         rows = []
         try:
             while True:
-                rows.append(self._log_queue.get_nowait())
+                rows.append(self._cmd_log_queue.get_nowait())
+        except queue.Empty:
+            pass
+        # 辅助状态日志不再显示在运行命令页，直接丢弃，避免刷屏
+        try:
+            while True:
+                self._log_queue.get_nowait()
         except queue.Empty:
             pass
         if self.log is None:
             return
-        for msg in rows:
-            self.log.insert(tk.END, msg + "\n")
         if rows:
+            # 相同内容 1 秒内只显示一次，避免注入/状态轮询刷屏
+            now = time.monotonic()
+            seen = getattr(self, "_log_dedupe", None)
+            if seen is None:
+                seen = self._log_dedupe = {}
+            fresh = []
+            for msg in rows:
+                last = seen.get(msg)
+                if last is not None and now - last < 1.0:
+                    continue
+                seen[msg] = now
+                fresh.append(msg)
+            if len(seen) > 400:
+                for key, when in list(seen.items()):
+                    if now - when > 10:
+                        seen.pop(key, None)
+            rows = fresh
+        if rows:
+            try:
+                self.log.configure(state=tk.NORMAL)
+            except tk.TclError:
+                return
+            for msg in rows:
+                self.log.insert(tk.END, msg + "\n")
+            try:
+                self.log.configure(state=tk.DISABLED)
+            except tk.TclError:
+                pass
             # 长时间挂机日志会很长，Tk Text 越满 see() 越慢；只留最近 1500 行
             try:
                 lines = int(self.log.index("end-1c").split(".")[0])
@@ -4603,6 +5751,566 @@ class AppUI:
         except Exception:  # noqa: BLE001
             pass
         self.root.destroy()
+
+    @staticmethod
+    def _guild_power_text(value: Any) -> str:
+        try:
+            return format(int(value), ",")
+        except (TypeError, ValueError):
+            return "0"
+
+    @staticmethod
+    def _guild_member_power_text(value: Any) -> str:
+        try:
+            return format(int(value), ",")
+        except (TypeError, ValueError):
+            return "0"
+
+    @classmethod
+    def _guild_team_text(cls, member: Dict[str, Any], teams=None, default: str = "未配置") -> str:
+        if teams is None:
+            teams = member.get("teamPowers") or []
+        if not teams:
+            return default
+        parts = []
+        for index, team in enumerate(teams):
+            if not isinstance(team, dict):
+                continue
+            slot = team.get("slot") or (index + 1)
+            parts.append("队%s %s" % (slot, cls._guild_member_power_text(team.get("power"))))
+        return " / ".join(parts) or "未配置"
+
+    @classmethod
+    def _guild_group_power(cls, members: List[Dict[str, Any]]):
+        power = sum(int(m.get("power") or 0) for m in members)
+        return power, 0, bool(members)
+
+    def _build_guild_panel(self, parent: ttk.Frame) -> None:
+        bar = ttk.Frame(parent)
+        bar.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(bar, text="阵营").pack(side=tk.LEFT)
+        self._guild_camp_var = tk.StringVar(value="全部")
+        ttk.Combobox(
+            bar, textvariable=self._guild_camp_var, values=["全部", "我方", "敌方"],
+            width=6, state="readonly",
+        ).pack(side=tk.LEFT, padx=(4, 10))
+        self._guild_query_btn = ttk.Button(
+            bar, text="查询", width=8, command=self._guild_query
+        )
+        self._guild_query_btn.pack(side=tk.LEFT)
+        self._guild_copy_btn = ttk.Button(
+            bar, text="复制结果", width=9, command=self._guild_copy
+        )
+        self._guild_copy_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self._guild_export_btn = ttk.Button(
+            bar, text="全部导出", width=9, command=self._guild_export_all
+        )
+        self._guild_export_btn.pack(side=tk.LEFT, padx=(6, 0))
+
+        self._guild_status = tk.StringVar(value="点「查询」读取据点成员与战力（每方 1~13 号据点）")
+        ttk.Label(
+            parent, textvariable=self._guild_status, foreground="#1a4d8f",
+        ).pack(fill=tk.X, anchor=tk.W, pady=(0, 4))
+
+        body = ttk.Frame(parent)
+        body.pack(fill=tk.BOTH, expand=True)
+        columns = ("camp", "stronghold", "count", "power", "members")
+        tree = ttk.Treeview(body, columns=columns, show="headings", height=8)
+        for col, text, width, anchor_side in (
+            ("camp", "阵营", 60, tk.CENTER),
+            ("stronghold", "据点", 70, tk.CENTER),
+            ("count", "人数", 50, tk.CENTER),
+            ("power", "总战力", 110, tk.E),
+            ("members", "成员", 360, tk.W),
+        ):
+            tree.heading(col, text=text)
+            tree.column(col, width=width, anchor=anchor_side, stretch=(col == "members"))
+        vsb = ttk.Scrollbar(body, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        detail = ttk.LabelFrame(parent, text="成员明细", padding=4)
+        detail.pack(fill=tk.X, pady=(6, 0))
+        text = tk.Text(detail, height=8, wrap=tk.WORD, font=("Microsoft YaHei UI", 9))
+        tsb = ttk.Scrollbar(detail, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=tsb.set, state=tk.DISABLED)
+        text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tsb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self._guild_tree = tree
+        self._guild_text = text
+        tree.bind("<<TreeviewSelect>>", self._guild_show_detail)
+
+    def _guild_query(self, export: bool = False) -> None:
+        tree = getattr(self, "_guild_tree", None)
+        if tree is None or not tree.winfo_exists():
+            return
+        if not self.assist.running:
+            try:
+                self.start_assist()
+            except Exception:  # noqa: BLE001
+                pass
+        if not export:
+            self._guild_export_pending = False
+        camp = {"我方": 1, "敌方": 2}.get(self._guild_camp_var.get(), 0)
+        result = self.assist.guild_intel_start(camp)
+        if not result.get("ok"):
+            self._guild_status.set("查询失败：%s" % (result.get("error") or "未知原因"))
+            if export:
+                self._guild_set_export_busy(False)
+                self._guild_export_pending = False
+            return
+        self._guild_status.set("查询中 0/%s…" % (result.get("total") or 26))
+        if not getattr(self, "_guild_polling", False):
+            self._guild_polling = True
+            self.root.after(300, self._guild_poll)
+
+    def _guild_poll(self) -> None:
+        tree = getattr(self, "_guild_tree", None)
+        if tree is None or not tree.winfo_exists():
+            self._guild_polling = False
+            return
+        state = self.assist.guild_intel_state()
+        if not state:
+            self.root.after(400, self._guild_poll)
+            return
+        done = int(state.get("done") or 0)
+        total = int(state.get("total") or 0)
+        if state.get("running"):
+            self._guild_status.set("查询中 %d/%d…" % (done, total))
+            self.root.after(350, self._guild_poll)
+            return
+        self._guild_polling = False
+        self._guild_render(state.get("rows") or [])
+        if getattr(self, "_guild_export_pending", False):
+            self._guild_export_pending = False
+            self.root.after(80, self._guild_start_export_teams)
+
+    def _guild_render(self, rows: List[Dict[str, Any]]) -> None:
+        tree = getattr(self, "_guild_tree", None)
+        if tree is None:
+            return
+        rows = sorted(
+            rows,
+            key=lambda row: (int(row.get("camp") or 0), int(row.get("id") or 0)),
+        )
+        self._guild_rows = rows
+        self._guild_teams_cache = {}
+        self._guild_teams_loading = False
+        self._guild_teams_key = None
+        try:
+            tree.delete(*tree.get_children())
+        except tk.TclError:
+            return
+        own_count = own_power = enemy_count = enemy_power = 0
+        own_unset = enemy_unset = 0
+        for row in rows:
+            camp = int(row.get("camp") or 0)
+            label = "我方" if camp == 1 else "敌方"
+            error = str(row.get("error") or "")
+            members = row.get("members") or []
+            if error:
+                count = 0
+                power_text = "0"
+                summary = "查询失败：%s" % error
+            else:
+                count = int(row.get("count") or len(members))
+                power, unset, has_real = self._guild_group_power(members)
+                power_text = self._guild_power_text(power)
+                if members:
+                    parts = []
+                    for member in members[:3]:
+                        name = str(member.get("name") or member.get("id") or "?")
+                        parts.append("%s(%s)" % (name, self._guild_member_power_text(member.get("power"))))
+                    summary = "、".join(parts)
+                    if len(members) > 3:
+                        summary += " 等 %d 人" % len(members)
+                else:
+                    summary = "（无人驻守）"
+                if camp == 1:
+                    own_count += count
+                    own_power += power
+                    own_unset += unset
+                elif camp == 2:
+                    enemy_count += count
+                    enemy_power += power
+                    enemy_unset += unset
+            tree.insert("", "end", values=(
+                label,
+                "%d 号" % int(row.get("id") or 0),
+                count,
+                power_text,
+                summary,
+            ))
+        unset_hint = ""
+        if own_unset or enemy_unset:
+            unset_hint = "（%d 人未配置队伍）" % (own_unset + enemy_unset)
+        self._guild_status.set(
+            "我方 %d 人 / 战力 %s；敌方 %d 人 / 战力 %s%s"
+            % (own_count, self._guild_power_text(own_power), enemy_count,
+               self._guild_power_text(enemy_power), unset_hint)
+        )
+        if rows:
+            first = tree.get_children()
+            if first:
+                tree.selection_set(first[0])
+
+    def _guild_show_detail(self, _event=None) -> None:
+        tree = getattr(self, "_guild_tree", None)
+        text = getattr(self, "_guild_text", None)
+        if tree is None or text is None:
+            return
+        selection = tree.selection()
+        if not selection:
+            return
+        index = tree.index(selection[0])
+        rows = getattr(self, "_guild_rows", [])
+        if index < 0 or index >= len(rows):
+            return
+        row = rows[index]
+        camp_id = int(row.get("camp") or 0)
+        spot_id = int(row.get("id") or 0)
+        camp = "我方" if camp_id == 1 else "敌方"
+        members = row.get("members") or []
+        cache = getattr(self, "_guild_teams_cache", {}).get((camp_id, spot_id))
+        loading = bool(getattr(self, "_guild_teams_loading", False)) and getattr(
+            self, "_guild_teams_key", None
+        ) == (camp_id, spot_id)
+        if (
+            members
+            and cache is None
+            and not getattr(self, "_guild_teams_loading", False)
+            and not getattr(self, "_guild_exporting", False)
+        ):
+            self._guild_start_teams(camp_id, spot_id)
+            loading = True
+        power, unset, has_real = self._guild_group_power(members)
+        power_text = self._guild_power_text(power)
+        lines = [
+            "%s %d 号据点｜人数 %s｜总战力 %s"
+            % (camp, int(row.get("id") or 0), row.get("count") or 0, power_text)
+        ]
+        error = str(row.get("error") or "")
+        if error:
+            lines.append("查询失败：%s" % error)
+        if unset:
+            lines.append("其中 %d 人未配置队伍，占位战力（100/200/300）不计入总战力。" % unset)
+        for member_index, member in enumerate(members, 1):
+            teams = None
+            if cache is not None:
+                teams = cache.get(str(member.get("id")))
+            if teams is not None:
+                team_default = "未配置"
+            elif loading:
+                team_default = "读取中…"
+            elif cache is None:
+                team_default = "未读取"
+            else:
+                team_default = "未配置"
+            lines.append(
+                "%2d. %s  总战力 %s  三队：%s  等级 %s  区服 %s  ID %s"
+                % (
+                    member_index,
+                    member.get("name") or "?",
+                    self._guild_member_power_text(member.get("power")),
+                    self._guild_team_text(member, teams, team_default),
+                    member.get("level") or 0,
+                    member.get("server") or "-",
+                    member.get("id") or "-",
+                )
+            )
+        if members and cache is None and not loading:
+            lines.append("分队战力未读取：点「查询」后重新选中据点。")
+        text.configure(state=tk.NORMAL)
+        text.delete("1.0", tk.END)
+        text.insert("1.0", "\n".join(lines))
+        text.configure(state=tk.DISABLED)
+
+    def _guild_start_teams(self, camp: int, stronghold: int) -> None:
+        key = (int(camp), int(stronghold))
+        self._guild_teams_key = key
+        self._guild_teams_loading = True
+        result = self.assist.guild_teams_start(camp, stronghold)
+        if not result.get("ok"):
+            self._guild_teams_loading = False
+            self._guild_teams_cache[key] = {}
+            self._guild_status.set("分队战力：%s" % (result.get("error") or "读取失败"))
+            self.root.after(50, self._guild_show_detail)
+            return
+        self._guild_status.set(
+            "正在读取 %d 号据点分队战力 0/%s…"
+            % (int(stronghold), result.get("total") or 0)
+        )
+        self.root.after(250, self._guild_poll_teams)
+
+    def _guild_poll_teams(self) -> None:
+        state = self.assist.guild_teams_state()
+        if not state:
+            self._guild_teams_loading = False
+            return
+        if state.get("running"):
+            self._guild_status.set(
+                "正在读取 %s 号据点分队战力 %d/%d…"
+                % (state.get("id") or 0, state.get("done") or 0, state.get("total") or 0)
+            )
+            self.root.after(300, self._guild_poll_teams)
+            return
+        key = (int(state.get("camp") or 0), int(state.get("id") or 0))
+        self._guild_teams_cache[key] = state.get("teams") or {}
+        self._guild_teams_loading = False
+        error = str(state.get("error") or "")
+        if error:
+            self._guild_status.set("分队战力读取失败：%s" % error)
+        else:
+            self._guild_status.set("分队战力已读取")
+        self._guild_show_detail()
+
+    def _guild_set_export_busy(self, busy: bool) -> None:
+        self._guild_exporting = bool(busy)
+        state = tk.DISABLED if busy else tk.NORMAL
+        for name in ("_guild_query_btn", "_guild_copy_btn", "_guild_export_btn"):
+            button = getattr(self, name, None)
+            if button is None:
+                continue
+            try:
+                button.configure(state=state)
+            except tk.TclError:
+                pass
+
+    def _guild_export_all(self) -> None:
+        """一键查询全部据点 + 每个成员的三个队战力，然后导出 TXT（可选 CSV）。"""
+        if getattr(self, "_guild_exporting", False):
+            return
+        self._guild_set_export_busy(True)
+        self._guild_export_pending = True
+        self._guild_export_rows = []
+        self._guild_export_index = 0
+        self._guild_export_errors = []
+        self._guild_export_retry = 0
+        try:
+            self._guild_camp_var.set("全部")
+        except tk.TclError:
+            pass
+        self._guild_status.set("准备导出：先查询全部据点…")
+        self._guild_query(export=True)
+
+    def _guild_start_export_teams(self) -> None:
+        rows = [
+            row for row in getattr(self, "_guild_rows", [])
+            if (row.get("members") or []) and not row.get("error")
+        ]
+        self._guild_export_rows = rows
+        self._guild_export_index = 0
+        self._guild_export_retry = 0
+        if not rows:
+            self._guild_finish_export()
+            return
+        self._guild_next_export_team()
+
+    def _guild_next_export_team(self) -> None:
+        rows = getattr(self, "_guild_export_rows", [])
+        index = getattr(self, "_guild_export_index", 0)
+        if index >= len(rows):
+            self._guild_finish_export()
+            return
+        row = rows[index]
+        camp = int(row.get("camp") or 0)
+        spot = int(row.get("id") or 0)
+        key = (camp, spot)
+        cache = getattr(self, "_guild_teams_cache", {})
+        if key in cache:
+            self._guild_export_index = index + 1
+            self._guild_export_retry = 0
+            self.root.after(15, self._guild_next_export_team)
+            return
+        result = self.assist.guild_teams_start(camp, spot)
+        if not result.get("ok"):
+            error = str(result.get("error") or "读取失败")
+            if "正在读取其他据点" in error and getattr(self, "_guild_export_retry", 0) < 40:
+                self._guild_export_retry += 1
+                self._guild_status.set("等待上一个据点读取完成…")
+                self.root.after(300, self._guild_next_export_team)
+                return
+            self._guild_export_errors.append("%s%d号：%s" % ("我方" if camp == 1 else "敌方", spot, error))
+            self._guild_export_index = index + 1
+            self._guild_export_retry = 0
+            self.root.after(30, self._guild_next_export_team)
+            return
+        self._guild_export_retry = 0
+        self._guild_status.set(
+            "正在读取分队 %d/%d 个据点（%s %d号）…"
+            % (index + 1, len(rows), "我方" if camp == 1 else "敌方", spot)
+        )
+        self.root.after(250, self._guild_poll_export_team)
+
+    def _guild_poll_export_team(self) -> None:
+        state = self.assist.guild_teams_state()
+        if not state:
+            self._guild_export_index += 1
+            self.root.after(50, self._guild_next_export_team)
+            return
+        if state.get("running"):
+            self._guild_status.set(
+                "正在读取分队 %d/%d 个据点，当前 %d/%d 人…"
+                % (
+                    getattr(self, "_guild_export_index", 0) + 1,
+                    len(getattr(self, "_guild_export_rows", [])),
+                    state.get("done") or 0,
+                    state.get("total") or 0,
+                )
+            )
+            self.root.after(300, self._guild_poll_export_team)
+            return
+        camp = int(state.get("camp") or 0)
+        spot = int(state.get("id") or 0)
+        if camp and spot:
+            self._guild_teams_cache[(camp, spot)] = state.get("teams") or {}
+        error = str(state.get("error") or "")
+        if error:
+            self._guild_export_errors.append(
+                "%s%d号：%s" % ("我方" if camp == 1 else "敌方", spot, error)
+            )
+        self._guild_export_index += 1
+        self.root.after(30, self._guild_next_export_team)
+
+    def _guild_finish_export(self) -> None:
+        self._guild_set_export_busy(False)
+        try:
+            self._guild_show_detail()
+        except tk.TclError:
+            pass
+        if not getattr(self, "_guild_rows", []):
+            self._guild_status.set("没有可导出的数据")
+            return
+        default_name = "公会战情报_%s.txt" % time.strftime("%Y%m%d_%H%M")
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="导出公会战情报",
+            defaultextension=".txt",
+            initialfile=default_name,
+            filetypes=[
+                ("文本文件（微信/QQ 可直接打开）", "*.txt"),
+                ("CSV 文件", "*.csv"),
+                ("所有文件", "*.*"),
+            ],
+        )
+        if not path:
+            self._guild_status.set("已取消导出（数据已缓存，可直接选中据点查看）")
+            return
+        try:
+            members = self._guild_write_table(path)
+        except OSError as exc:
+            self._guild_status.set("导出失败：%s" % exc)
+            messagebox.showerror("导出失败", str(exc), parent=self.root)
+            return
+        errors = len(getattr(self, "_guild_export_errors", []))
+        text = "已导出 %d 个据点 / %d 人" % (
+            len(getattr(self, "_guild_export_rows", [])), members
+        )
+        if errors:
+            text += "；%d 个据点读取失败" % errors
+        self._guild_status.set(text + "：" + path)
+
+    def _guild_write_table(self, path: str) -> int:
+        total_members = 0
+        delimiter = "\t" if path.lower().endswith(".txt") else ","
+        with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle, delimiter=delimiter)
+            writer.writerow([
+                "阵营", "据点", "序号", "成员", "总战力",
+                "队1战力", "队2战力", "队3战力", "等级", "区服", "ID",
+            ])
+            for row in getattr(self, "_guild_rows", []):
+                camp = int(row.get("camp") or 0)
+                label = "我方" if camp == 1 else "敌方"
+                spot = int(row.get("id") or 0)
+                cache = getattr(self, "_guild_teams_cache", {}).get((camp, spot)) or {}
+                for index, member in enumerate(row.get("members") or [], 1):
+                    teams = cache.get(str(member.get("id"))) or []
+                    by_slot: Dict[int, Any] = {}
+                    for team in teams:
+                        if not isinstance(team, dict):
+                            continue
+                        try:
+                            slot = int(team.get("slot") or 0)
+                            by_slot[slot] = int(team.get("power") or 0)
+                        except (TypeError, ValueError):
+                            continue
+                    writer.writerow([
+                        label,
+                        spot,
+                        index,
+                        member.get("name") or "?",
+                        int(member.get("power") or 0),
+                        by_slot.get(1, ""),
+                        by_slot.get(2, ""),
+                        by_slot.get(3, ""),
+                        member.get("level") or 0,
+                        member.get("server") or "",
+                        member.get("id") or "",
+                    ])
+                    total_members += 1
+            writer.writerow([])
+            writer.writerow(["汇总"])
+            writer.writerow(["阵营", "人数", "真实总战力", "未配置人数"])
+            for camp in (1, 2):
+                members = [
+                    member
+                    for row in getattr(self, "_guild_rows", [])
+                    if int(row.get("camp") or 0) == camp
+                    for member in (row.get("members") or [])
+                ]
+                power, unset, _ = self._guild_group_power(members)
+                writer.writerow([
+                    "我方" if camp == 1 else "敌方",
+                    len(members),
+                    power,
+                    unset,
+                ])
+        return total_members
+
+    def _guild_copy(self) -> None:
+        rows = getattr(self, "_guild_rows", [])
+        if not rows:
+            self._guild_status.set("还没有查询结果")
+            return
+        lines: List[str] = []
+        for row in rows:
+            camp = "我方" if int(row.get("camp") or 0) == 1 else "敌方"
+            members = row.get("members") or []
+            power, unset, has_real = self._guild_group_power(members)
+            power_text = "未配置" if members and not has_real else self._guild_power_text(power)
+            lines.append(
+                "%s %d 号据点  人数 %s  总战力 %s"
+                % (camp, int(row.get("id") or 0), row.get("count") or 0, power_text)
+            )
+            if unset:
+                lines.append("  其中 %d 人未配置队伍（占位战力不计入总战力）" % unset)
+            if row.get("error"):
+                lines.append("  查询失败：%s" % row.get("error"))
+                continue
+            cache = getattr(self, "_guild_teams_cache", {}).get(
+                (int(row.get("camp") or 0), int(row.get("id") or 0))
+            ) or {}
+            for member in members:
+                teams = cache.get(str(member.get("id")))
+                lines.append(
+                    "  %s  总战力 %s  三队：%s  等级 %s  区服 %s  ID %s"
+                    % (
+                        member.get("name") or "?",
+                        self._guild_member_power_text(member.get("power")),
+                        self._guild_team_text(member, teams, "未读取"),
+                        member.get("level") or 0,
+                        member.get("server") or "-",
+                        member.get("id") or "-",
+                    )
+                )
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(lines))
+        self._guild_status.set("已复制 %d 条据点记录" % len(rows))
 
     def run(self) -> None:
         self.root.mainloop()

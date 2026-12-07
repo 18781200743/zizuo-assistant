@@ -15,8 +15,11 @@ ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 RELEASE_NAME = f"zizuo助手_{datetime.now().strftime('%Y%m%d')}"
 
-# 打包发布时绝对不带的个人字段（仅顶层）：密钥、命令、任务、抽卡记录、自定义背景
-PERSONAL_TOP_KEYS = {"license", "commands_text", "tasks", "gacha_cdp", "ui"}
+# 打包发布时绝对不带的个人字段（仅顶层）：密钥、命令、任务、抽卡记录、自定义背景、百炼营地记录/账号
+PERSONAL_TOP_KEYS = {
+    "license", "commands_text", "tasks", "gacha_cdp", "ui",
+    "camp_lottery", "camp_official",
+}
 
 # 敏感字段名（不区分大小写）；注意不要用单独的 key，避免误伤 hotkey / boss_keywords
 SENSITIVE_KEY_RE = re.compile(
