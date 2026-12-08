@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 226
+RUNTIME_VERSION = 227
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 226
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 226;
+  const VERSION = 227;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -5154,35 +5154,47 @@ RUNTIME_JS = r"""
 
           // 第二跳：回原地，最多重试 8 秒
           box.reason = '已复活，正在回原地…';
-          box.returnTo = { x: spot.x, y: spot.y, until: now() + 20000 };
           let back = false;
-          const t2 = now();
-          while (now() - t2 < 8000) {
-            try { teleportNoFx(spot.x, spot.y); } catch (_) { teleportFire(spot.x, spot.y); }
-            const t3 = now();
-            while (now() - t3 < 600) {
-              await new Promise(r => setTimeout(r, 40));
-              let p = null;
-              try { p = teamLeaderSpot(); } catch (_) { p = null; }
-              if (near2(p, spot)) { back = true; break; }
+          // MEMK 原地复活时队伍根本没离开，已经在原地就不要再发传送：
+          // 服务端会把传送目标夹到最近的可行走点，多发一次反而会把角色挪动几十个单位。
+          let here0 = null;
+          try { here0 = teamLeaderSpot(); } catch (_) { here0 = null; }
+          if (near2(here0, spot)) {
+            back = true;
+            box.returnTo = null;
+          } else {
+            box.returnTo = { x: spot.x, y: spot.y, until: now() + 20000 };
+            const t2 = now();
+            while (now() - t2 < 8000) {
+              let here = null;
+              try { here = teamLeaderSpot(); } catch (_) { here = null; }
+              if (near2(here, spot)) { back = true; break; }
+              try { teleportNoFx(spot.x, spot.y); } catch (_) { teleportFire(spot.x, spot.y); }
+              const t3 = now();
+              while (now() - t3 < 600) {
+                await new Promise(r => setTimeout(r, 40));
+                let p = null;
+                try { p = teamLeaderSpot(); } catch (_) { p = null; }
+                if (near2(p, spot)) { back = true; break; }
+              }
+              if (back) break;
+              // 瞬移没动就退回带加载的传送
+              try { teleportFire(spot.x, spot.y); } catch (_) { /* ignore */ }
+              const t4 = now();
+              while (now() - t4 < 1200) {
+                await new Promise(r => setTimeout(r, 100));
+                let p = null;
+                try { p = teamLeaderSpot(); } catch (_) { p = null; }
+                if (near2(p, spot)) { back = true; break; }
+              }
+              if (back) break;
+              await new Promise(r => setTimeout(r, 200));
             }
-            if (back) break;
-            // 瞬移没动就退回带加载的传送
-            try { teleportFire(spot.x, spot.y); } catch (_) { /* ignore */ }
-            const t4 = now();
-            while (now() - t4 < 1200) {
-              await new Promise(r => setTimeout(r, 100));
-              let p = null;
-              try { p = teamLeaderSpot(); } catch (_) { p = null; }
-              if (near2(p, spot)) { back = true; break; }
-            }
-            if (back) break;
-            await new Promise(r => setTimeout(r, 200));
+            if (back) box.returnTo = null;
           }
           dropLoading();
           suppressLanding(3500);
           reviveLog(back ? '已回到原地' : '回原地失败，转补传');
-          if (back) box.returnTo = null;
 
           box.count += 1;
           const cost = ((now() - began) / 1000).toFixed(1);
