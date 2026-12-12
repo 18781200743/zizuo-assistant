@@ -473,6 +473,12 @@
     setOn("fChest", chest.enabled, "开启");
     var chestStatusEl = $("chestStatus");
     if (chestStatusEl) chestStatusEl.textContent = chest.reason || "尚未开启";
+    var fog = state.fog || {};
+    var fogBtn = $("fFog");
+    if (fogBtn) {
+      fogBtn.classList.toggle("on", !!fog.enabled);
+      fogBtn.textContent = fog.enabled ? "恢复迷雾" : "解锁迷雾";
+    }
     var combat = state.combat || {};
     setOn("fDmg", (combat.damage || {}).enabled, "开启");
     setOn("fShield", (combat.shield || {}).enabled, "开启");
@@ -1320,8 +1326,547 @@
     return isFinite(n) ? n.toFixed(2) + "%" : "-";
   }
 
+  // ---------- 极速快乐（快乐刷金 / 刷木） ----------
+  var FAST_ROUTE = [
+    ["树精长老", -2511, 3901],
+    ["巨型蜘蛛", -5478, 4667],
+    ["岩石巨像", -8677, 1828],
+    ["火焰石像", -13571, 1372],
+    ["疯牛魔王", -13422, -408],
+    ["剧毒蝎王", -10645, -2546],
+    ["独眼食人魔", -2815, 282],
+    ["树精领主", -5897, -1790]
+  ];
+  var FAST_DEFAULT_NAMES = FAST_ROUTE.map(function (item) { return item[0]; });
+  var FAST_SELECT_KEY = "zz_fast_monsters";
+  var FAST_DAILY_KEY = "zz_fast_daily";
+  var FAST_MODE_KEY = "zz_fast_mode";
+  var fastSelected = loadFastSelected();
+  var fastMonstersOpen = false;
+  var fastRunning = false;
+  var fastTimer = null;
+  var fastGoldEarned = 0;
+  var fastGoldLast = null;
+  var fastWoodBase = 0;
+  var fastWoodLast = 0;
+  var fastDaily = loadFastDaily();
+  var fastSaveAt = 0;
+  var fastPollErrors = 0;
+  var FAST_CAP_KEY = "zz_fast_cap";
+  var FAST_TIMER_KEY = "zz_fast_timer";
+  var fastResting = false;
+  var fastRestartAt = 0;
+  var fastStopAt = 0;
+  var fastRestTimer = null;
+  var fastElapsed = 0;
+  var fastActiveAt = 0;
+
+  function hourText() {
+    var d = new Date();
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return todayText() + " " + p(d.getHours());
+  }
+
+  function fastActiveSeconds() {
+    return fastElapsed + (fastActiveAt ? (Date.now() - fastActiveAt) / 1000 : 0);
+  }
+
+  function loadFastLimit() {
+    var out = { capEnabled: true, cap: 12000, timerMinutes: 0 };
+    try {
+      var obj = JSON.parse(localStorage.getItem(FAST_CAP_KEY) || "null");
+      if (obj && typeof obj === "object") {
+        out.capEnabled = obj.enabled !== false;
+        var cap = Number(obj.cap);
+        if (isFinite(cap)) out.cap = Math.max(0, Math.min(100000000, Math.round(cap)));
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      var t = Number(localStorage.getItem(FAST_TIMER_KEY));
+      if (isFinite(t)) out.timerMinutes = Math.max(0, Math.min(4320, Math.round(t)));
+    } catch (e) { /* ignore */ }
+    return out;
+  }
+
+  function saveFastLimit(value) {
+    try {
+      localStorage.setItem(FAST_CAP_KEY, JSON.stringify({
+        enabled: !!value.capEnabled,
+        cap: Math.max(0, Math.min(100000000, Math.round(Number(value.cap) || 0)))
+      }));
+      localStorage.setItem(FAST_TIMER_KEY, String(
+        Math.max(0, Math.min(4320, Math.round(Number(value.timerMinutes) || 0)))
+      ));
+    } catch (e) { /* ignore */ }
+  }
+
+  function currentFastLimit() {
+    var enabled = true, cap = 12000, minutes = 0;
+    var on = $("fastCapOn");
+    if (on) enabled = !!on.checked;
+    var c = $("fastCap");
+    if (c) {
+      var n = parseInt(c.value, 10);
+      if (isFinite(n)) cap = n;
+    }
+    var h = $("fastTimerH");
+    var m = $("fastTimerM");
+    if (h && m) {
+      var hh = parseInt(h.value, 10) || 0;
+      var mm = parseInt(m.value, 10) || 0;
+      minutes = hh * 60 + mm;
+    }
+    return {
+      capEnabled: enabled,
+      cap: Math.max(0, Math.min(100000000, cap)),
+      timerMinutes: Math.max(0, Math.min(4320, minutes))
+    };
+  }
+
+  function loadFastLimitToUi() {
+    var value = loadFastLimit();
+    if ($("fastCapOn")) $("fastCapOn").checked = !!value.capEnabled;
+    if ($("fastCap")) $("fastCap").value = String(value.cap);
+    if ($("fastTimerH")) $("fastTimerH").value = String(Math.floor(value.timerMinutes / 60));
+    if ($("fastTimerM")) $("fastTimerM").value = String(value.timerMinutes % 60);
+  }
+
+  function onFastLimitChange() {
+    var value = currentFastLimit();
+    saveFastLimit(value);
+    if ($("fastCap")) $("fastCap").value = String(value.cap);
+    if ($("fastTimerH")) $("fastTimerH").value = String(Math.floor(value.timerMinutes / 60));
+    if ($("fastTimerM")) $("fastTimerM").value = String(value.timerMinutes % 60);
+  }
+
+  function todayText() {
+    var d = new Date();
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+  }
+
+  function loadFastSelected() {
+    try {
+      var raw = localStorage.getItem(FAST_SELECT_KEY);
+      if (!raw) return FAST_DEFAULT_NAMES.slice();
+      var arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return FAST_DEFAULT_NAMES.slice();
+      var out = [];
+      FAST_ROUTE.forEach(function (item) {
+        if (arr.indexOf(item[0]) >= 0) out.push(item[0]);
+      });
+      return out;
+    } catch (e) {
+      return FAST_DEFAULT_NAMES.slice();
+    }
+  }
+
+  function saveFastSelected() {
+    try { localStorage.setItem(FAST_SELECT_KEY, JSON.stringify(fastSelected)); } catch (e) { /* ignore */ }
+  }
+
+  function loadFastDaily() {
+    var today = todayText();
+    var hour = hourText();
+    try {
+      var obj = JSON.parse(localStorage.getItem(FAST_DAILY_KEY) || "null");
+      if (!obj || obj.date !== today) {
+        return { date: today, gold: 0, wood: 0, hourKey: hour, hourGold: 0 };
+      }
+      var hourGold = 0;
+      if (String(obj.hourKey || "") === hour) {
+        hourGold = Math.max(0, Number(obj.hourGold) || 0);
+      }
+      return {
+        date: today,
+        gold: Math.max(0, Number(obj.gold) || 0),
+        wood: Math.max(0, Number(obj.wood) || 0),
+        hourKey: hour,
+        hourGold: hourGold
+      };
+    } catch (e) {
+      return { date: today, gold: 0, wood: 0, hourKey: hour, hourGold: 0 };
+    }
+  }
+
+  function saveFastDaily() {
+    try { localStorage.setItem(FAST_DAILY_KEY, JSON.stringify(fastDaily)); } catch (e) { /* ignore */ }
+  }
+
+  function fmtAmount(value) {
+    var n = Number(value) || 0;
+    if (Math.abs(n) >= 100000000) return (n / 100000000).toFixed(2) + "亿";
+    if (Math.abs(n) >= 10000) return (n / 10000).toFixed(2) + "万";
+    return String(Math.round(n));
+  }
+
+  function renderFastMonsters() {
+    var box = $("fastMonsterList");
+    if (!box) return;
+    box.innerHTML = "";
+    FAST_ROUTE.forEach(function (item) {
+      var name = item[0];
+      var label = document.createElement("label");
+      label.className = "fast-check";
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = fastSelected.indexOf(name) >= 0;
+      cb.disabled = fastRunning || fastResting;
+      cb.onchange = function () {
+        if (cb.checked) {
+          if (fastSelected.indexOf(name) < 0) fastSelected.push(name);
+        } else {
+          fastSelected = fastSelected.filter(function (n) { return n !== name; });
+        }
+        saveFastSelected();
+        renderFastPickLabel();
+      };
+      var text = document.createElement("span");
+      text.textContent = name;
+      label.appendChild(cb);
+      label.appendChild(text);
+      box.appendChild(label);
+    });
+    box.classList.toggle("open", !!fastMonstersOpen);
+  }
+
+  function renderFastPickLabel() {
+    var el = $("fastPickLabel");
+    if (!el) return;
+    var mode = ($("fastMode") && $("fastMode").value === "wood") ? "wood" : "gold";
+    el.textContent = mode === "wood"
+      ? "刷木"
+      : "已选 " + fastSelected.length + " 只";
+  }
+
+  function onFastModeChange() {
+    var el = $("fastMode");
+    var mode = el && el.value === "wood" ? "wood" : "gold";
+    try { localStorage.setItem(FAST_MODE_KEY, mode); } catch (e) { /* ignore */ }
+    var pick = $("fastPick");
+    if (pick) pick.disabled = mode === "wood";
+    if (mode === "wood") {
+      fastMonstersOpen = false;
+      var box = $("fastMonsterList");
+      if (box) box.classList.remove("open");
+    }
+    renderFastPickLabel();
+  }
+
+  function loadFastMode() {
+    var el = $("fastMode");
+    if (!el) return;
+    try {
+      var mode = localStorage.getItem(FAST_MODE_KEY);
+      if (mode === "wood" || mode === "gold") el.value = mode;
+    } catch (e) { /* ignore */ }
+    onFastModeChange();
+  }
+
+  function fastStatus(text) {
+    var el = $("fastStatus");
+    if (el) el.textContent = String(text || "");
+  }
+
+  function fastButton(running) {
+    var btn = $("fastStart");
+    if (!btn) return;
+    btn.textContent = running ? "停止" : "开始";
+    btn.classList.toggle("on", !!running);
+  }
+
+  function updateFastStats(gold, wood) {
+    var session = $("fastSession");
+    if (session) session.textContent = "本轮金币 +" + Math.round(gold) + " · 木头 +" + Math.round(wood);
+    var today = $("fastToday");
+    if (today) today.textContent = "今日金币 +" + Math.round(fastDaily.gold) + " · 木头 +" + Math.round(fastDaily.wood);
+    var rate = $("fastRate");
+    if (!rate) return;
+    var elapsed = fastActiveSeconds();
+    if (!fastActiveAt || elapsed < 10) {
+      rate.textContent = "效率：计算中…（至少跑 10 秒）";
+      return;
+    }
+    rate.textContent = "效率：约 " + fmtAmount(Math.round(gold * 3600 / elapsed))
+      + " 金币/小时 · " + Math.round(wood * 3600 / elapsed) + " 木头/小时";
+  }
+
+  function buildFastScript(mode) {
+    if (mode === "wood") {
+      return "# 极速快乐·刷木\n刷木(木材)\n循环()";
+    }
+    var lines = [
+      "# 极速快乐·快乐刷金",
+      "# 只打勾选的怪；打死立刻下一只，最后刷新地图再循环"
+    ];
+    FAST_ROUTE.forEach(function (item) {
+      if (fastSelected.indexOf(item[0]) < 0) return;
+      lines.push("瞬移(" + item[1] + "," + item[2] + ")");
+      lines.push("清怪(" + item[0] + ")");
+    });
+    if (fastSelected.length === 0) return "";
+    lines.push("刷新地图()");
+    lines.push("循环()");
+    return lines.join("\n");
+  }
+
+  function startFast(auto) {
+    if (auto !== true) {
+      if (fastRunning || fastResting) {
+        stopFast();
+        return;
+      }
+      onFastLimitChange();
+    }
+    if (!game) { fastStatus("先打开游戏"); return; }
+    if (!injected) { fastStatus("游戏还没连上，等状态变成已注入再试"); return; }
+    if (!build) { fastStatus("还没识别到游戏版本，请先进游戏主界面"); return; }
+    var mode = ($("fastMode") && $("fastMode").value === "wood") ? "wood" : "gold";
+    if (mode === "gold" && fastSelected.length === 0) {
+      fastStatus("先点「选择怪物」勾选至少一只怪");
+      return;
+    }
+    var content = buildFastScript(mode);
+    if (!content) { fastStatus("没有可运行的脚本"); return; }
+    var payload = { slots: { 1: content }, start: 1, fast: true };
+    var limit = loadFastLimit();
+    if (auto !== true) {
+      var earlyDaily = loadFastDaily();
+      if (limit.capEnabled && limit.cap > 0
+          && (Number(earlyDaily.hourGold) || 0) >= limit.cap) {
+        // 这个小时已经刷够了：直接休息，等下一个整点
+        fastDaily = earlyDaily;
+        fastRunning = false;
+        fastResting = true;
+        fastRestartAt = nextHourTs();
+        fastElapsed = 0;
+        fastActiveAt = 0;
+        fastGoldEarned = 0;
+        fastGoldLast = null;
+        fastWoodBase = 0;
+        fastWoodLast = 0;
+        fastStopAt = limit.timerMinutes > 0
+          ? Date.now() + limit.timerMinutes * 60000 : 0;
+        fastButton(true);
+        renderFastMonsters();
+        updateFastStats(0, 0);
+        fastRestStatus(limit.cap);
+        if (fastRestTimer) clearTimeout(fastRestTimer);
+        fastRestTimer = setTimeout(fastRestPoll, 1000);
+        return;
+      }
+    }
+
+    fastRunning = true;
+    fastResting = false;
+    fastRestartAt = 0;
+    fastPollErrors = 0;
+    if (auto === true) {
+      fastActiveAt = Date.now();
+    } else {
+      fastElapsed = 0;
+      fastActiveAt = Date.now();
+      fastGoldEarned = 0;
+      fastGoldLast = null;
+      fastWoodBase = 0;
+      fastWoodLast = 0;
+      fastSaveAt = 0;
+      fastDaily = loadFastDaily();
+      fastStopAt = limit.timerMinutes > 0 ? Date.now() + limit.timerMinutes * 60000 : 0;
+      if (limit.timerMinutes > 0) {
+        fastStatus("已设定 " + limit.timerMinutes + " 分钟后停止");
+      }
+    }
+    if (fastRestTimer) { clearTimeout(fastRestTimer); fastRestTimer = null; }
+    fastButton(true);
+    fastStatus("正在启动…");
+    renderFastMonsters();
+    updateFastStats(fastGoldEarned, Math.max(0, fastWoodLast - fastWoodBase));
+    if (fastTimer) { clearTimeout(fastTimer); fastTimer = null; }
+    // 和运行命令一样：把游戏切到前台，否则隐藏的 webview 里瞬移/采集可能不生效
+    if (game) backToGame();
+    loadRunnerSource(function () {
+      injectRunner();
+      setTimeout(function () {
+        gameRpcJson("runStart", { payload: payload }, function (res, err) {
+          if (!fastRunning) return;
+          if (err || !res || !res.ok) {
+            fastRunning = false;
+            if (auto === true) {
+              fastResting = true;
+              fastRestartAt = Date.now() + 30000;
+              fastButton(true);
+              fastStatus("自动继续失败，" + ((res && res.message) || err || "未知错误") + "；30 秒后重试");
+              if (fastRestTimer) clearTimeout(fastRestTimer);
+              fastRestTimer = setTimeout(fastRestPoll, 1000);
+            } else {
+              fastButton(false);
+              fastStatus((res && res.message) || err || "启动失败");
+            }
+            renderFastMonsters();
+            return;
+          }
+          fastStatus("运行中…");
+          fastPoll();
+        }, 6000);
+      }, 400);
+    });
+  }
+
+  function stopFast() {
+    if (!fastRunning && !fastResting) return;
+    if (fastResting) {
+      fastElapsed = fastActiveSeconds();
+      fastActiveAt = 0;
+    }
+    fastRunning = false;
+    fastResting = false;
+    fastRestartAt = 0;
+    fastStopAt = 0;
+    if (fastTimer) { clearTimeout(fastTimer); fastTimer = null; }
+    if (fastRestTimer) { clearTimeout(fastRestTimer); fastRestTimer = null; }
+    gameRpcJson("runStop", {}, function () { /* ignore */ });
+    fastButton(false);
+    fastStatus("已停止");
+    renderFastMonsters();
+    saveFastDaily();
+  }
+
+  function nextHourTs() {
+    var d = new Date();
+    return new Date(
+      d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() + 1, 0, 2, 0
+    ).getTime();
+  }
+
+  function fastRestStatus(cap) {
+    var left = Math.max(0, Math.round((fastRestartAt - Date.now()) / 1000));
+    fastStatus(
+      "本小时已达上限 " + fmtAmount(cap) + " 金币，休息中；"
+      + Math.floor(left / 60) + " 分 " + (left % 60) + " 秒后自动继续（点停止可取消）"
+    );
+  }
+
+  function enterFastRest(cap) {
+    fastElapsed = fastActiveSeconds();
+    fastActiveAt = 0;
+    fastRunning = false;
+    fastResting = true;
+    fastRestartAt = nextHourTs();
+    if (fastTimer) { clearTimeout(fastTimer); fastTimer = null; }
+    gameRpcJson("runStop", {}, function () { /* ignore */ });
+    fastButton(true);
+    renderFastMonsters();
+    saveFastDaily();
+    fastRestStatus(cap);
+    if (fastRestTimer) clearTimeout(fastRestTimer);
+    fastRestTimer = setTimeout(fastRestPoll, 1000);
+  }
+
+  function fastRestPoll() {
+    if (!fastResting) return;
+    if (fastStopAt && Date.now() >= fastStopAt) {
+      stopFast();
+      fastStatus("定时到点，已停止");
+      return;
+    }
+    if (Date.now() >= fastRestartAt) {
+      if (fastRestTimer) { clearTimeout(fastRestTimer); fastRestTimer = null; }
+      fastResting = false;
+      startFast(true);
+      return;
+    }
+    fastRestStatus(Number((loadFastLimit() || {}).cap) || 0);
+    fastRestTimer = setTimeout(fastRestPoll, 1000);
+  }
+
+  function fastPoll() {
+    if (!fastRunning) return;
+    if (fastStopAt && Date.now() >= fastStopAt) {
+      stopFast();
+      fastStatus("定时到点，已停止");
+      return;
+    }
+    gameRpcJson("runStatus", {}, function (st, err) {
+      if (!fastRunning) return;
+      if (err || !st) {
+        fastPollErrors += 1;
+        if (fastPollErrors >= 5) {
+          fastRunning = false;
+          fastButton(false);
+          fastStatus("已断开，已停止");
+          renderFastMonsters();
+          saveFastDaily();
+          return;
+        }
+        fastTimer = setTimeout(fastPoll, 800);
+        return;
+      }
+      fastPollErrors = 0;
+      var today = todayText();
+      var hourKey = hourText();
+      if (!fastDaily || fastDaily.date !== today) {
+        fastDaily = { date: today, gold: 0, wood: 0, hourKey: hourKey, hourGold: 0 };
+      } else if (String(fastDaily.hourKey || "") !== hourKey) {
+        fastDaily.hourKey = hourKey;
+        fastDaily.hourGold = 0;
+      }
+      var gold = state && state.map ? Number(state.map.gold) : NaN;
+      if (isFinite(gold)) {
+        if (fastGoldLast === null) fastGoldLast = gold;
+        else if (gold > fastGoldLast) {
+          var gain = gold - fastGoldLast;
+          fastGoldEarned += gain;
+          fastDaily.gold += gain;
+          fastDaily.hourGold = (Number(fastDaily.hourGold) || 0) + gain;
+          fastGoldLast = gold;
+        } else {
+          fastGoldLast = gold;
+        }
+      }
+      var wood = Number(st.fastWood) || 0;
+      if (wood > fastWoodLast) {
+        fastDaily.wood += wood - fastWoodLast;
+        fastWoodLast = wood;
+      }
+      var woodEarned = Math.max(0, wood - fastWoodBase);
+      updateFastStats(fastGoldEarned, woodEarned);
+      if (Date.now() - fastSaveAt >= 5000) {
+        fastSaveAt = Date.now();
+        saveFastDaily();
+      }
+      if (!st.running) {
+        fastRunning = false;
+        fastButton(false);
+        fastStatus(st.error ? ("已停止：" + st.error) : "已停止");
+        renderFastMonsters();
+        saveFastDaily();
+        return;
+      }
+      var limit = loadFastLimit();
+      var statusText = "运行中";
+      if (limit.capEnabled && limit.cap > 0) {
+        statusText += " · 本小时 " + fmtAmount(Number(fastDaily.hourGold) || 0)
+          + "/" + fmtAmount(limit.cap) + " 金币";
+      }
+      if (fastStopAt) {
+        var left = Math.max(0, Math.round((fastStopAt - Date.now()) / 1000));
+        statusText += " · 定时剩 " + Math.floor(left / 60) + ":"
+          + (left % 60 < 10 ? "0" : "") + (left % 60);
+      }
+      fastStatus(statusText);
+      if (limit.capEnabled && limit.cap > 0
+          && (Number(fastDaily.hourGold) || 0) >= limit.cap) {
+        enterFastRest(limit.cap);
+        return;
+      }
+      fastTimer = setTimeout(fastPoll, 500);
+    }, 4000);
+  }
+
   function showFeature(key) {
     var features = [
+      ["fast", "fastPanel", "playFast"],
       ["plank", "plankPanel", "playPlank"]
     ];
     features.forEach(function (item) {
@@ -1477,18 +2022,39 @@
     if (redMsEl) {
       try {
         var savedRedMs = parseInt(localStorage.getItem("zz_red_ms") || "20", 10);
-        redMsEl.value = String(Math.max(10, Math.min(1000, savedRedMs || 20)));
+        redMsEl.value = String(Math.max(5, Math.min(50, savedRedMs || 20)));
       } catch (e) { /* ignore */ }
     }
+    var redModeEl = $("redMode");
+    if (redModeEl) {
+      try {
+        var savedRedMode = localStorage.getItem("zz_red_mode") || "zz";
+        redModeEl.value = savedRedMode === "bk" ? "bk" : "zz";
+      } catch (e) { redModeEl.value = "zz"; }
+    }
+    function currentRedMode() {
+      var el = $("redMode");
+      return el && String(el.value) === "bk" ? "bk" : "zz";
+    }
+    function applyRedMode() {
+      var el = $("redMs");
+      var ms = 20;
+      try { ms = parseInt(el && el.value, 10) || 20; } catch (e) { ms = 20; }
+      ms = Math.max(5, Math.min(50, ms));
+      var mode = currentRedMode();
+      try { localStorage.setItem("zz_red_mode", mode); } catch (e) { /* ignore */ }
+      send("redConfig", { tickMs: ms, gapMs: 0, mode: mode });
+    }
+    if (redModeEl) redModeEl.onchange = applyRedMode;
     $("fRed").onclick = function () {
       withAccess("地图 / 红包", function () {
         var el = $("redMs");
         var ms = 20;
         try { ms = parseInt(el && el.value, 10) || 20; } catch (e) { ms = 20; }
-        ms = Math.max(10, Math.min(1000, ms));
+        ms = Math.max(5, Math.min(50, ms));
         if (el) el.value = String(ms);
         try { localStorage.setItem("zz_red_ms", String(ms)); } catch (e) { /* ignore */ }
-        send("redConfig", { tickMs: ms, gapMs: 0 });
+        send("redConfig", { tickMs: ms, gapMs: 0, mode: currentRedMode() });
         toggle("redPacket");
       });
     };
@@ -1585,6 +2151,35 @@
     if (playPlankBtn) playPlankBtn.onclick = function () {
       withAccess("跳一跳", function () { showFeature("plank"); });
     };
+    var playFastBtn = $("playFast");
+    if (playFastBtn) playFastBtn.onclick = function () {
+      withAccess("极速快乐", function () { showFeature("fast"); });
+    };
+    var fastStartBtn = $("fastStart");
+    if (fastStartBtn) fastStartBtn.onclick = function () {
+      withAccess("极速快乐", startFast);
+    };
+    var fastPickBtn = $("fastPick");
+    if (fastPickBtn) fastPickBtn.onclick = function () {
+      if ($("fastMode") && $("fastMode").value === "wood") return;
+      fastMonstersOpen = !fastMonstersOpen;
+      var box = $("fastMonsterList");
+      if (box) box.classList.toggle("open", fastMonstersOpen);
+    };
+    var fastModeEl = $("fastMode");
+    if (fastModeEl) fastModeEl.onchange = onFastModeChange;
+    loadFastLimitToUi();
+    ["fastCapOn", "fastCap", "fastTimerH", "fastTimerM"].forEach(function (id) {
+      var el = $(id);
+      if (!el) return;
+      el.onchange = onFastLimitChange;
+      if (el.type !== "checkbox") el.onblur = onFastLimitChange;
+      if (el.type === "checkbox") el.onclick = onFastLimitChange;
+    });
+    renderFastMonsters();
+    renderFastPickLabel();
+    loadFastMode();
+    updateFastStats(0, 0);
     var plankRunBtn = $("plankRun");
     if (plankRunBtn) plankRunBtn.onclick = function () {
       withAccess("跳一跳", togglePlank);
@@ -1624,6 +2219,7 @@
       } catch (e) { /* ignore */ }
       plankReset();
       plankSetStatus("已停止");
+      if (fastRunning || fastResting) stopFast();
       evalGame("(window.__zzAssist&&window.__zzAssist.stopAll&&window.__zzAssist.stopAll(),'ok')");
       setStatus("已全部关闭");
       render();
@@ -1739,7 +2335,6 @@
     var cmdNew = $("cmdNew");
     var cmdRename = $("cmdRename");
     var cmdClear = $("cmdClear");
-    var cmdRecord = $("cmdRecord");
 
     function saveCmdSlots() {
       try {
@@ -2165,6 +2760,7 @@
             sec.classList.add("open");
             btn.classList.add("sel");
             if (pair[0] === "catGacha") gachaStats();
+            if (pair[0] === "catPlay") showFeature("fast");
           }
         };
         if (pair[0] === "catMap") withAccess("地图 / 红包", run);
@@ -2174,6 +2770,16 @@
     });
     $("fClear").onclick = function () {
       withAccess("复活 / 闪现", function () { send("clearStuck", 1); flashRevive("清除成功"); });
+    };
+    var fogBtn = $("fFog");
+    if (fogBtn) fogBtn.onclick = function () {
+      withAccess("复活 / 闪现", function () {
+        var on = !!(state && state.fog && state.fog.enabled);
+        send("fog", !on);
+        fogBtn.classList.toggle("on", !on);
+        fogBtn.textContent = on ? "解锁迷雾" : "恢复迷雾";
+        flashRevive(on ? "迷雾已恢复" : "迷雾已解锁");
+      });
     };
     $("btnListBack").onclick = function () { showPage("pageFunc"); };
     var listRefreshBtn = $("btnListRefresh");

@@ -9,12 +9,33 @@ from typing import Any, Dict, List, Optional
 from .gacha_store import DEFAULT_GACHA, normalize_gacha
 
 
+# 极速快乐·快乐刷金 可选怪物（和 instruction_library.FAST_GOLD_ROUTE 对应）
+FAST_GOLD_MONSTERS = [
+    "树精长老",
+    "巨型蜘蛛",
+    "岩石巨像",
+    "火焰石像",
+    "疯牛魔王",
+    "剧毒蝎王",
+    "独眼食人魔",
+    "树精领主",
+]
+
 DEFAULT_ASSIST: Dict[str, Any] = {
     # 小怪 / BOSS 死亡后各等多少秒再重进地图
     "mob_seconds": 1,
     "boss_seconds": 3,
-    # 红包扫描间隔（毫秒，10-1000）：越小越快，注意风控
+    # 红包扫描间隔（毫秒，5-50）：越小越快，注意风控
     "red_interval_ms": 20,
+    # 抢红包实现：zz = 本家（精确金额 + 事件/轮询/重试）；bk = 百氪风格（简化统计）
+    "red_packet_mode": "zz",
+    # 极速快乐·快乐刷金 勾选的怪物（默认全选）
+    "fast_gold_monsters": FAST_GOLD_MONSTERS.copy(),
+    # 极速快乐·每小时金币上限：达到后休息到下一个整点自动继续（0 = 不限）
+    "fast_gold_cap_enabled": True,
+    "fast_gold_cap": 12000,
+    # 极速快乐·定时停止（分钟，0 = 不启用）
+    "fast_timer_minutes": 0,
     # 自动宝箱：每 8 秒检查当前地图的 BOSS 掉落宝箱并自动开箱
     "chest_enabled": False,
     # 解锁迷雾：隐藏当前地图的雾层（客户端显示，不改服务器数据）
@@ -83,7 +104,8 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
             if key not in value:
                 continue
             item = value[key]
-            if key in ("mob_enabled", "boss_enabled", "revive_enabled", "chest_enabled", "fog_enabled"):
+            if key in ("mob_enabled", "boss_enabled", "revive_enabled", "chest_enabled",
+                       "fog_enabled", "fast_gold_cap_enabled"):
                 data[key] = bool(item)
             elif key in ("mob_seconds", "boss_seconds"):
                 try:
@@ -151,7 +173,28 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
                     data[key] = {str(k): str(v) for k, v in item.items() if isinstance(v, str)}
             elif key == "red_interval_ms":
                 try:
-                    data[key] = max(10, min(1000, int(item)))
+                    data[key] = max(5, min(50, int(item)))
+                except (TypeError, ValueError):
+                    continue
+            elif key == "red_packet_mode":
+                text = str(item or "").strip().lower()
+                data[key] = "bk" if text == "bk" else "zz"
+            elif key == "fast_gold_monsters":
+                if isinstance(item, list):
+                    picked: List[str] = []
+                    for name in item:
+                        text = str(name or "").strip()
+                        if text in FAST_GOLD_MONSTERS and text not in picked:
+                            picked.append(text)
+                    data[key] = picked
+            elif key == "fast_gold_cap":
+                try:
+                    data[key] = max(0, min(100000000, int(round(float(item)))))
+                except (TypeError, ValueError):
+                    continue
+            elif key == "fast_timer_minutes":
+                try:
+                    data[key] = max(0, min(72 * 60, int(round(float(item)))))
                 except (TypeError, ValueError):
                     continue
             elif key == "auto_open_window":

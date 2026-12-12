@@ -37,7 +37,11 @@ from .cdp_click import find_page_ws
 from .game_assist import GameAssist, load_mapping
 from .instruction_library import (
     CATEGORY_ALL,
+    FAST_GOLD_MONSTERS,
+    FAST_GOLD_ROUTE,
     convert_to_coords,
+    fast_gold_script,
+    fast_wood_script,
     format_content,
     library_instructions,
     load_library,
@@ -1773,7 +1777,30 @@ class AppUI:
         self.assist_red_btn.grid(row=0, column=3, padx=(6, 4))
         self.assist_red_status = tk.StringVar(value="尚未开启")
 
-        ttk.Label(free, text="红包兜底").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
+        # 两套实现二选一：本家（精确统计）/ 百氪风格（简化统计）
+        ttk.Label(free, text="实现").grid(row=1, column=0, sticky=tk.W, pady=(6, 0))
+        red_mode = str(assist.get("red_packet_mode") or "zz").strip().lower()
+        self.assist_red_mode_var = tk.StringVar(
+            value="百氪风格" if red_mode == "bk" else "本家（精确）"
+        )
+        self.assist_red_mode_box = ttk.Combobox(
+            free,
+            textvariable=self.assist_red_mode_var,
+            state="readonly",
+            width=12,
+            values=("本家（精确）", "百氪风格"),
+        )
+        self.assist_red_mode_box.grid(
+            row=1, column=1, columnspan=2, sticky=tk.W, padx=6, pady=(6, 0)
+        )
+        self.assist_red_mode_box.bind(
+            "<<ComboboxSelected>>", lambda _e: self._on_red_mode_change()
+        )
+        ttk.Label(
+            free, text="切换立即生效", foreground="#9fb0c9",
+        ).grid(row=1, column=3, columnspan=2, sticky=tk.W, pady=(6, 0))
+
+        ttk.Label(free, text="红包兜底(本家)").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
         self.assist_red_ms_var = tk.StringVar(value=str(assist.get("red_interval_ms", 20)))
         ttk.Entry(
             free, textvariable=self.assist_red_ms_var, width=6, justify="center",
@@ -1871,6 +1898,15 @@ class AppUI:
         )
         self.assist_blink_btn = ttk.Button(blink, text="闪现", width=6, command=self.blink_assist)
         self.assist_blink_btn.grid(row=0, column=3, sticky=tk.W, padx=(0, 6))
+        # 闪现采集：瞬移到最近的木材/矿石并采集（走运行指令里的「采集」）
+        ttk.Button(
+            blink, text="打木", width=6,
+            command=lambda: self.collect_resource("木材", "打木"),
+        ).grid(row=0, column=4, sticky=tk.W, padx=(0, 4))
+        ttk.Button(
+            blink, text="打矿", width=6,
+            command=lambda: self.collect_resource("矿石", "打矿"),
+        ).grid(row=0, column=5, sticky=tk.W, padx=(0, 6))
         self.assist_blink_status = tk.StringVar(value="")
         ttk.Label(
             blink, textvariable=self.assist_blink_status, foreground="#9fb0c9", wraplength=440,
@@ -2255,8 +2291,13 @@ class AppUI:
         chooser.pack(fill=tk.X, pady=(0, 8))
         for col in range(2):
             chooser.columnconfigure(col, weight=1)
-        # 功能玩法：跳一跳 + 百炼营地官方接口 + 公会情报
-        play_items = [("plank", "跳一跳"), ("camp", "百炼营地"), ("guild", "公会情报")]
+        # 功能玩法：极速快乐 + 跳一跳 + 百炼营地官方接口 + 公会情报
+        play_items = [
+            ("fast", "极速快乐"),
+            ("plank", "跳一跳"),
+            ("camp", "百炼营地"),
+            ("guild", "公会情报"),
+        ]
         for index, (key, text) in enumerate(play_items):
             row, col = divmod(index, 2)
             span = 2 if index == len(play_items) - 1 and len(play_items) % 2 else 1
@@ -2424,8 +2465,140 @@ class AppUI:
         self._build_guild_panel(guild)
         self._play_panels["guild"] = guild
 
-        # 进页面先显示跳一跳
-        self._play_select("plank")
+        # ---- 极速快乐（快乐刷金 / 刷木 + 收益统计）----
+        fast = ttk.LabelFrame(content, text="极速快乐", padding=8)
+        fast.columnconfigure(4, weight=1)
+        ttk.Label(fast, text="模式", foreground="#1e3a8a").grid(
+            row=0, column=0, sticky=tk.W
+        )
+        self.assist_fast_mode_var = tk.StringVar(value="快乐刷金")
+        self.assist_fast_mode_box = ttk.Combobox(
+            fast,
+            textvariable=self.assist_fast_mode_var,
+            state="readonly",
+            width=10,
+            values=("快乐刷金", "刷木"),
+        )
+        self.assist_fast_mode_box.grid(row=0, column=1, sticky=tk.W, padx=6)
+        self.assist_fast_mode_box.bind(
+            "<<ComboboxSelected>>", lambda _e: self._on_fast_mode_change()
+        )
+        self.assist_fast_btn = ttk.Button(
+            fast,
+            text="开始",
+            width=8,
+            style="Accent.TButton",
+            command=self.toggle_fast_farm,
+        )
+        self.assist_fast_btn.grid(row=0, column=2, sticky=tk.W, padx=(6, 0))
+        self.assist_fast_monsters_btn = ttk.Button(
+            fast, text="选择怪物", width=9, command=self.toggle_fast_monster_panel,
+        )
+        self.assist_fast_monsters_btn.grid(row=0, column=3, sticky=tk.W, padx=(6, 0))
+        self.assist_fast_monsters_var = tk.StringVar(value="刷金怪物：8 只")
+        ttk.Label(
+            fast, textvariable=self.assist_fast_monsters_var, foreground="#1a4d8f",
+        ).grid(row=0, column=4, sticky=tk.W, padx=6)
+
+        # 勾选怪物：直接在这下面勾，不做弹框
+        self._fast_monster_vars: Dict[str, tk.BooleanVar] = {}
+        self.assist_fast_monsters_frame = ttk.Frame(fast)
+        self.assist_fast_monsters_frame.grid(
+            row=1, column=0, columnspan=5, sticky=tk.W, pady=(6, 0)
+        )
+        _selected = set(self._fast_gold_selected())
+        for _i, (_name, _x, _y) in enumerate(FAST_GOLD_ROUTE):
+            _var = tk.BooleanVar(value=_name in _selected)
+            ttk.Checkbutton(
+                self.assist_fast_monsters_frame,
+                text=_name,
+                variable=_var,
+                command=self._on_fast_monster_toggle,
+            ).grid(row=_i // 2, column=_i % 2, sticky=tk.W, padx=(0, 18), pady=1)
+            self._fast_monster_vars[_name] = _var
+        self.assist_fast_monsters_frame.grid_remove()
+
+        # 每小时金币上限 / 定时停止
+        self.assist_fast_cap_on_var = tk.BooleanVar(
+            value=bool(self._fast_limit_cfg().get("cap_enabled"))
+        )
+        self.assist_fast_cap_var = tk.StringVar(
+            value=str(int(self._fast_limit_cfg().get("cap") or 0))
+        )
+        _timer_minutes = int(self._fast_limit_cfg().get("timer_minutes") or 0)
+        self.assist_fast_timer_h_var = tk.StringVar(value=str(_timer_minutes // 60))
+        self.assist_fast_timer_m_var = tk.StringVar(value=str(_timer_minutes % 60))
+        limit_row = ttk.Frame(fast)
+        limit_row.grid(row=2, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        ttk.Checkbutton(
+            limit_row,
+            text="每小时金币上限",
+            variable=self.assist_fast_cap_on_var,
+            command=self._on_fast_limit_change,
+        ).pack(side=tk.LEFT)
+        entry_cap = ttk.Entry(limit_row, textvariable=self.assist_fast_cap_var, width=8)
+        entry_cap.pack(side=tk.LEFT, padx=(4, 2))
+        ttk.Label(limit_row, text="金币（达到后休息到下一个整点自动继续）").pack(side=tk.LEFT)
+        timer_row = ttk.Frame(fast)
+        timer_row.grid(row=3, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
+        ttk.Label(timer_row, text="定时停止").pack(side=tk.LEFT)
+        entry_h = ttk.Entry(timer_row, textvariable=self.assist_fast_timer_h_var, width=4)
+        entry_h.pack(side=tk.LEFT, padx=(4, 1))
+        ttk.Label(timer_row, text="小时").pack(side=tk.LEFT)
+        entry_m = ttk.Entry(timer_row, textvariable=self.assist_fast_timer_m_var, width=4)
+        entry_m.pack(side=tk.LEFT, padx=(8, 1))
+        ttk.Label(timer_row, text="分钟（0 = 不启用）").pack(side=tk.LEFT)
+        for _w in (entry_cap, entry_h, entry_m):
+            _w.bind("<FocusOut>", lambda _e: self._on_fast_limit_change())
+            _w.bind("<Return>", lambda _e: self._on_fast_limit_change())
+
+        self.assist_fast_gold_var = tk.StringVar(value="本轮金币 +0 · 木头 +0")
+        self.assist_fast_today_var = tk.StringVar(value="今日金币 +0 · 木头 +0")
+        self.assist_fast_rate_var = tk.StringVar(value="效率：-- 金币/小时")
+        fast_stats = ttk.Frame(fast)
+        fast_stats.grid(row=4, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        ttk.Label(
+            fast_stats, textvariable=self.assist_fast_gold_var, foreground="#b45309",
+        ).pack(anchor=tk.W)
+        ttk.Label(
+            fast_stats, textvariable=self.assist_fast_today_var, foreground="#475569",
+        ).pack(anchor=tk.W)
+        ttk.Label(
+            fast_stats, textvariable=self.assist_fast_rate_var, foreground="#4338ca",
+        ).pack(anchor=tk.W)
+        self.assist_fast_status = tk.StringVar(value="未开始")
+        ttk.Label(
+            fast, textvariable=self.assist_fast_status, foreground="#475569",
+            wraplength=440, justify=tk.LEFT,
+        ).grid(row=5, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
+
+        # 极速快乐运行状态（toggle_fast_farm / _update_fast_farm_stats 里读写）
+        self._fast_running = False
+        self._fast_resting = False
+        self._fast_restart_at = 0.0
+        self._fast_stop_at = 0.0
+        self._fast_content = ""
+        self._fast_build = ""
+        self._fast_auto = False
+        self._fast_auto_at = 0.0
+        self._fast_mode = ""
+        self._fast_gold_earned = 0
+        self._fast_gold_last = None
+        self._fast_wood_base = 0
+        self._fast_wood_last = 0
+        self._fast_started_at = 0.0
+        self._fast_elapsed = 0.0
+        self._fast_rate_frozen = False
+        self._fast_pending = None
+        self._fast_daily = self._load_fast_daily()
+        self._fast_save_at = 0.0
+        self._refresh_fast_daily_label()
+        self._refresh_fast_monster_label()
+        self._on_fast_mode_change()
+        self._play_panels["fast"] = fast
+
+        # 进页面先显示极速快乐
+        self._play_select("fast")
 
     def _play_select(self, key: str) -> None:
         """点功能按钮：只显示选中功能的下面内容，并高亮按钮。"""
@@ -2450,7 +2623,7 @@ class AppUI:
                     bg="#eef2ff", fg="#1e3a8a",
                     activebackground="#dbeafe", activeforeground="#1e3a8a",
                 )
-        if key in ("plank", "guild") and not self.assist.running:
+        if key in ("plank", "guild", "fast") and not self.assist.running:
             try:
                 self.start_assist()
             except Exception:  # noqa: BLE001
@@ -3966,6 +4139,25 @@ class AppUI:
                     self._set_run_button(False)
                     self._set_commands_editable(True)
                     self.cmd_status.set(("✔ " if ok else "■ ") + str(message or ""))
+                    if getattr(self, "_blink_collect_running", False):
+                        self._blink_collect_running = False
+                        self.assist_blink_status.set(
+                            ("✔ " if ok else "■ ") + "闪现采集"
+                            + ("完成" if ok else "：" + str(message or ""))
+                        )
+                    if getattr(self, "_fast_running", False):
+                        self._finish_fast_rate()
+                        self._fast_running = False
+                        self._save_fast_daily()
+                        try:
+                            self.assist_fast_btn.configure(text="开始")
+                            self.assist_fast_mode_box.configure(state="readonly")
+                        except tk.TclError:
+                            pass
+                        self.assist_fast_status.set(
+                            ("✔ " if ok else "■ ") + "极速快乐已停止"
+                            + ("" if ok else "：" + str(message or ""))
+                        )
                     self.cmd_text.tag_remove("run", "1.0", tk.END)
                     if getattr(self, "_convert_mode", False):
                         self._finish_convert()
@@ -4071,9 +4263,14 @@ class AppUI:
         red_ms_var = getattr(self, "assist_red_ms_var", None)
         if red_ms_var is not None:
             try:
-                assist["red_interval_ms"] = max(10, min(1000, int(red_ms_var.get().strip() or "20")))
+                assist["red_interval_ms"] = max(5, min(50, int(red_ms_var.get().strip() or "20")))
             except (ValueError, AttributeError):
                 pass
+        red_mode_var = getattr(self, "assist_red_mode_var", None)
+        if red_mode_var is not None:
+            assist["red_packet_mode"] = (
+                "bk" if str(red_mode_var.get()).strip() == "百氪风格" else "zz"
+            )
         assist["revive_mode"] = "tp"
         assist["revive_delay"] = 0
         self.config["assist"] = assist
@@ -4084,6 +4281,17 @@ class AppUI:
         if not self.assist.running:
             self.assist.start()
             self.append_log("游戏辅助已自动连接：打开游戏窗口后会自己注入运行时")
+        # 把当前选择的红包实现先下发给页面；页面重载后 _reapply 也会补发
+        try:
+            cfg = normalize_assist(self.config.get("assist"))
+            red_ms = max(5, min(50, int(cfg.get("red_interval_ms") or 20)))
+            self.assist.set_feature("redConfig", {
+                "tickMs": red_ms,
+                "gapMs": 0,
+                "mode": cfg.get("red_packet_mode") or "zz",
+            })
+        except Exception:  # noqa: BLE001
+            pass
         self._restore_assist_features()
 
     def _restore_assist_features(self) -> None:
@@ -4257,17 +4465,32 @@ class AppUI:
         self.assist.reconnect()
         self.append_log("已重新连接游戏窗口：正在重新注入运行时…")
 
-    @staticmethod
-    @staticmethod
-    @classmethod
-    @classmethod
-    @classmethod
     def stop_assist(self) -> None:
+        if getattr(self, "_fast_running", False):
+            try:
+                self.instruction_runner.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._fast_running = False
+            self._save_fast_daily()
         self._disable_click_teleport()
         self.assist.stop()
         self.append_log("游戏辅助已停止（页面里的开关状态会在下次连接时恢复）")
 
     def stop_all_assist(self) -> None:
+        if getattr(self, "_fast_running", False):
+            try:
+                self.instruction_runner.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._fast_running = False
+            try:
+                self.assist_fast_btn.configure(text="开始")
+                self.assist_fast_mode_box.configure(state="readonly")
+            except tk.TclError:
+                pass
+            self._save_fast_daily()
+            self.assist_fast_status.set("已停止")
         self.assist.stop_all()
         self.append_log("已发送：全部关闭")
 
@@ -4297,6 +4520,36 @@ class AppUI:
         except Exception:  # noqa: BLE001
             pass
         self.append_log("已发送：%s迷雾" % ("解锁" if enabled else "恢复"))
+
+    def _red_mode_code(self) -> str:
+        """界面显示名 → 运行时模式：bk=百氪风格，zz=本家。"""
+        try:
+            label = str(self.assist_red_mode_var.get()).strip()
+        except Exception:  # noqa: BLE001
+            label = ""
+        return "bk" if label == "百氪风格" else "zz"
+
+    def _on_red_mode_change(self) -> None:
+        """切换红包实现：先存配置；如果红包正开着，立刻让页面重新挂载。"""
+        mode = self._red_mode_code()
+        label = "百氪风格" if mode == "bk" else "本家（精确）"
+        try:
+            assist_cfg = normalize_assist(self.config.get("assist"))
+            assist_cfg["red_packet_mode"] = mode
+            self.config["assist"] = assist_cfg
+            self._save_config_async()
+        except Exception:  # noqa: BLE001
+            pass
+        enabled = bool(((self.assist.state or {}).get("redPacket") or {}).get("enabled"))
+        if enabled:
+            try:
+                red_ms = max(5, min(50, int(self.assist_red_ms_var.get().strip() or "20")))
+            except (ValueError, AttributeError):
+                red_ms = 20
+            self.assist.set_feature("redConfig", {"tickMs": red_ms, "gapMs": 0, "mode": mode})
+            self.append_log(f"红包实现已切换为：{label}（正在重新挂载）")
+        else:
+            self.append_log(f"红包实现已设为：{label}（下次开启生效）")
 
     def toggle_assist(self, feature: str) -> None:
         if not self.assist.running:
@@ -4362,14 +4615,20 @@ class AppUI:
 
         if feature == "redPacket":
             try:
-                red_ms = max(10, min(1000, int(self.assist_red_ms_var.get().strip() or "20")))
+                red_ms = max(5, min(50, int(self.assist_red_ms_var.get().strip() or "20")))
             except (ValueError, AttributeError):
-                messagebox.showerror("参数错误", "红包间隔需要是 10-1000 的整数毫秒")
+                messagebox.showerror("参数错误", "红包间隔需要是 5-50 的整数毫秒")
                 return
-            self.assist.set_feature("redConfig", {"tickMs": red_ms, "gapMs": 0})
+            red_mode = self._red_mode_code()
+            self.assist.set_feature("redConfig", {
+                "tickMs": red_ms,
+                "gapMs": 0,
+                "mode": red_mode,
+            })
             try:
                 assist_cfg = normalize_assist(self.config.get("assist"))
                 assist_cfg["red_interval_ms"] = red_ms
+                assist_cfg["red_packet_mode"] = red_mode
                 self.config["assist"] = assist_cfg
                 self._save_config_async()
             except Exception:  # noqa: BLE001
@@ -4378,9 +4637,10 @@ class AppUI:
         self.assist.set_feature(feature, not enabled)
         label = {"redPacket": "快速抢红包"}.get(feature, feature)
         if feature == "redPacket":
+            mode_label = "百氪风格" if red_mode == "bk" else "本家"
             self.assist_red_btn.configure(text="关闭" if not enabled else "开启")
             self.assist_red_status.set(
-                ("正在开启（%dms）…" % red_ms) if not enabled else "正在关闭…"
+                ("正在开启（%s，%dms）…" % (mode_label, red_ms)) if not enabled else "正在关闭…"
             )
         self.append_log(f"已发送：{'关闭' if enabled else '开启'}{label}")
 
@@ -4808,6 +5068,637 @@ class AppUI:
         self.assist_blink_status.set(f"正在找「{target}」…")
         self.append_log(f"已发送：闪现到「{target}」")
 
+    def collect_resource(self, keyword: str, label: str) -> None:
+        """闪现采集：用运行指令里的「采集」瞬移到最近的木材/矿石并采集。"""
+        if self.instruction_runner.running:
+            messagebox.showinfo("闪现采集", "正在运行指令，先停止再试")
+            return
+        if not self.assist.running:
+            try:
+                self.start_assist()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            build = self.assist.current_build()
+        except Exception:  # noqa: BLE001
+            build = ""
+        if not build:
+            messagebox.showinfo("闪现采集", "还没识别到游戏版本，请先进游戏主界面")
+            return
+        content = f"# 闪现{label}\n采集({keyword})"
+        try:
+            self.instruction_runner.start(
+                f"闪现{label}",
+                content,
+                load_mapping(),
+                build=build,
+                slots={1: content},
+                start_slot=1,
+                silent_slot=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("闪现采集", str(exc))
+            return
+        self._blink_collect_running = True
+        self.assist_blink_status.set(f"正在闪现{label}…")
+        self.append_log(f"已开始：闪现{label}（采集 {keyword}）")
+
+    def _fast_daily_path(self):
+        return project_root() / "saves" / "fast_farm_stats.json"
+
+    def _load_fast_daily(self) -> Dict[str, Any]:
+        today = time.strftime("%Y-%m-%d")
+        hour_key = time.strftime("%Y-%m-%d %H")
+        try:
+            data = json.loads(self._fast_daily_path().read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            data = {}
+        if not isinstance(data, dict) or str(data.get("date") or "") != today:
+            return {"date": today, "gold": 0, "wood": 0,
+                    "hour_key": hour_key, "hour_gold": 0}
+        try:
+            gold = max(0, int(data.get("gold") or 0))
+        except (TypeError, ValueError):
+            gold = 0
+        try:
+            wood = max(0, int(data.get("wood") or 0))
+        except (TypeError, ValueError):
+            wood = 0
+        hour_gold = 0
+        if str(data.get("hour_key") or "") == hour_key:
+            try:
+                hour_gold = max(0, int(data.get("hour_gold") or 0))
+            except (TypeError, ValueError):
+                hour_gold = 0
+        return {"date": today, "gold": gold, "wood": wood,
+                "hour_key": hour_key, "hour_gold": hour_gold}
+
+    def _save_fast_daily(self) -> None:
+        try:
+            self._fast_daily_path().write_text(
+                json.dumps(self._fast_daily, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _fmt_amount(value: Any) -> str:
+        try:
+            num = int(value)
+        except (TypeError, ValueError):
+            return str(value)
+        if abs(num) >= 100000000:
+            return "%.2f亿" % (num / 100000000.0)
+        if abs(num) >= 10000:
+            return "%.2f万" % (num / 10000.0)
+        return str(num)
+
+    def _update_fast_rate(self, elapsed: float, wood_earned: int = 0) -> None:
+        if elapsed < 10:
+            try:
+                self.assist_fast_rate_var.set("效率：计算中…（至少跑 10 秒）")
+            except tk.TclError:
+                pass
+            return
+        gold_rate = int(round(max(0, self._fast_gold_earned) * 3600.0 / elapsed))
+        wood_rate = int(round(max(0, int(wood_earned or 0)) * 3600.0 / elapsed))
+        try:
+            self.assist_fast_rate_var.set(
+                "效率：约 %s 金币/小时 · %d 木头/小时"
+                % (self._fmt_amount(gold_rate), wood_rate)
+            )
+        except tk.TclError:
+            pass
+
+    def _finish_fast_rate(self) -> None:
+        if not self._fast_started_at or getattr(self, "_fast_rate_frozen", False):
+            return
+        elapsed = float(self._fast_elapsed or 0) + max(
+            0.0, time.monotonic() - float(self._fast_started_at)
+        )
+        self._fast_elapsed = elapsed
+        wood = int(getattr(self.instruction_runner, "fast_wood", 0) or 0)
+        wood_earned = max(0, wood - int(self._fast_wood_base or 0))
+        self._update_fast_rate(self._fast_elapsed, wood_earned)
+        self._fast_rate_frozen = True
+
+    def _refresh_fast_daily_label(self) -> None:
+        try:
+            daily = getattr(self, "_fast_daily", {}) or {}
+            self.assist_fast_today_var.set(
+                "今日金币 +%s · 木头 +%s"
+                % (int(daily.get("gold") or 0), int(daily.get("wood") or 0))
+            )
+        except (tk.TclError, TypeError, ValueError):
+            pass
+
+    def _fast_limit_cfg(self) -> Dict[str, Any]:
+        """极速快乐的金币上限/定时配置：界面上的输入优先，其次配置文件。"""
+        cap_enabled = True
+        cap = 12000
+        minutes = 0
+        try:
+            cfg = normalize_assist((getattr(self, "config", {}) or {}).get("assist"))
+            cap_enabled = bool(cfg.get("fast_gold_cap_enabled", True))
+            cap = int(cfg.get("fast_gold_cap") or 0)
+            minutes = int(cfg.get("fast_timer_minutes") or 0)
+        except Exception:  # noqa: BLE001
+            pass
+        var = getattr(self, "assist_fast_cap_on_var", None)
+        if var is not None:
+            try:
+                cap_enabled = bool(var.get())
+            except tk.TclError:
+                pass
+        var = getattr(self, "assist_fast_cap_var", None)
+        if var is not None:
+            try:
+                cap = int(float(str(var.get()).strip() or 0))
+            except (tk.TclError, TypeError, ValueError):
+                pass
+        hv = getattr(self, "assist_fast_timer_h_var", None)
+        mv = getattr(self, "assist_fast_timer_m_var", None)
+        if hv is not None and mv is not None:
+            try:
+                hours = int(float(str(hv.get()).strip() or 0))
+                mins = int(float(str(mv.get()).strip() or 0))
+                minutes = hours * 60 + mins
+            except (tk.TclError, TypeError, ValueError):
+                pass
+        return {
+            "cap_enabled": bool(cap_enabled),
+            "cap": max(0, min(100000000, int(cap))),
+            "timer_minutes": max(0, min(72 * 60, int(minutes))),
+        }
+
+    def _on_fast_limit_change(self) -> None:
+        """金币上限 / 定时停止输入框变化：夹到合法范围并写回配置。"""
+        values = self._fast_limit_cfg()
+        try:
+            self.assist_fast_cap_var.set(str(values["cap"]))
+            self.assist_fast_timer_h_var.set(str(values["timer_minutes"] // 60))
+            self.assist_fast_timer_m_var.set(str(values["timer_minutes"] % 60))
+        except tk.TclError:
+            pass
+        try:
+            assist = normalize_assist((self.config or {}).get("assist"))
+            assist["fast_gold_cap_enabled"] = bool(values["cap_enabled"])
+            assist["fast_gold_cap"] = int(values["cap"])
+            assist["fast_timer_minutes"] = int(values["timer_minutes"])
+            self.config["assist"] = assist
+            self._save_config_async()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _next_hour_epoch() -> float:
+        """下一个整点的 epoch（多给 2 秒，避开整点瞬间服务器还没结算）。"""
+        lt = time.localtime()
+        base = time.mktime(
+            (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, 0, 0, 0, 0, -1)
+        )
+        return base + 3600 + 2
+
+    def _fast_gold_selected(self) -> List[str]:
+        """当前勾选的刷金怪物；配置缺失时默认全选。"""
+        try:
+            cfg = normalize_assist(self.config.get("assist"))
+            names = cfg.get("fast_gold_monsters")
+            if not isinstance(names, list):
+                return list(FAST_GOLD_MONSTERS)
+            return [str(name).strip() for name in names if str(name).strip()]
+        except Exception:  # noqa: BLE001
+            return list(FAST_GOLD_MONSTERS)
+
+    def _refresh_fast_monster_label(self) -> None:
+        try:
+            names = self._fast_gold_selected()
+            self.assist_fast_monsters_var.set("刷金怪物：%d 只" % len(names))
+        except tk.TclError:
+            pass
+
+    def _on_fast_mode_change(self) -> None:
+        gold = self.assist_fast_mode_var.get() != "刷木"
+        try:
+            self.assist_fast_monsters_btn.configure(
+                state=tk.NORMAL if gold else tk.DISABLED
+            )
+            if not gold:
+                self.assist_fast_monsters_frame.grid_remove()
+        except tk.TclError:
+            pass
+
+    def toggle_fast_monster_panel(self) -> None:
+        """展开/收起下面的怪物勾选框（不弹窗）。"""
+        try:
+            frame = self.assist_fast_monsters_frame
+            if frame.winfo_ismapped():
+                frame.grid_remove()
+            else:
+                frame.grid()
+        except tk.TclError:
+            pass
+
+    def _on_fast_monster_toggle(self) -> None:
+        """勾/取消一只怪，立刻写回配置。"""
+        selected = [
+            name
+            for name, _x, _y in FAST_GOLD_ROUTE
+            if self._fast_monster_vars.get(name) is not None
+            and self._fast_monster_vars[name].get()
+        ]
+        try:
+            cfg = normalize_assist(self.config.get("assist"))
+            cfg["fast_gold_monsters"] = selected
+            self.config["assist"] = cfg
+            self._save_config_async()
+        except Exception:  # noqa: BLE001
+            pass
+        self._refresh_fast_monster_label()
+
+    def toggle_fast_farm(self) -> None:
+        """极速快乐：快乐刷金 / 刷木，循环跑并统计本轮金币和木头。"""
+        if getattr(self, "_fast_running", False) or getattr(self, "_fast_resting", False):
+            self._stop_fast_farm_hard("已停止")
+            return
+        if getattr(self, "_fast_pending", None):
+            self._fast_pending = None
+            self.assist_fast_status.set("已取消")
+            return
+        self._on_fast_limit_change()
+        if self.instruction_runner.running:
+            messagebox.showinfo("极速快乐", "运行指令正在跑，先停止再试")
+            return
+        mode = "wood" if self.assist_fast_mode_var.get() == "刷木" else "gold"
+        if mode == "wood":
+            content = fast_wood_script()
+        else:
+            selected = self._fast_gold_selected()
+            if not selected:
+                messagebox.showinfo(
+                    "极速快乐", "先点「选择怪物」勾选至少一只怪"
+                )
+                return
+            content = fast_gold_script(selected)
+        if not content:
+            messagebox.showinfo(
+                "极速快乐", "没有找到刷金脚本，请先在「选择怪物」里勾选怪物"
+            )
+            return
+        if not self.assist.running:
+            try:
+                self.start_assist()
+            except Exception:  # noqa: BLE001
+                pass
+        build = self._fast_current_build()
+        if not build:
+            # 游戏页/运行时可能刚启动，先等 8 秒，别一上来就弹失败
+            self._fast_pending = {
+                "mode": mode,
+                "content": content,
+                "until": time.monotonic() + 8.0,
+            }
+            self.assist_fast_status.set("正在等待游戏页/版本识别…（点开始取消）")
+            self.append_log("极速快乐：正在等待游戏页连接和版本识别…")
+            self.root.after(300, self._poll_fast_farm_ready)
+            return
+        self._start_fast_farm(mode, content, build)
+
+    def _fast_current_build(self) -> str:
+        """优先读运行时 build；读不到再从状态栏「辅助已连接（xxx）」兜底。"""
+        try:
+            build = str(self.assist.current_build() or "").strip()
+        except Exception:  # noqa: BLE001
+            build = ""
+        if build:
+            return build
+        try:
+            status = self.assist_message_var.get()
+        except Exception:  # noqa: BLE001
+            status = ""
+        if "已连接" in status and "（" in status and "）" in status:
+            candidate = status.split("（", 1)[1].split("）", 1)[0].strip()
+            if candidate and candidate != "未知版本":
+                return candidate
+        return ""
+
+    def _poll_fast_farm_ready(self) -> None:
+        pending = getattr(self, "_fast_pending", None)
+        if not pending:
+            return
+        build = self._fast_current_build()
+        if build:
+            self._fast_pending = None
+            self._start_fast_farm(pending["mode"], pending["content"], build)
+            return
+        if time.monotonic() >= float(pending.get("until") or 0):
+            self._fast_pending = None
+            try:
+                status = self.assist_message_var.get()
+            except Exception:  # noqa: BLE001
+                status = ""
+            self.assist_fast_status.set("未连接：等待游戏页")
+            messagebox.showinfo(
+                "极速快乐",
+                "还没连上游戏页 / 没识别到版本。\n\n"
+                "当前状态：%s\n\n"
+                "请用 zizuo 的「打开游戏窗口」打开游戏（不要用普通浏览器或百氪的窗口），"
+                "登录并进入游戏主界面，等顶部显示「辅助已连接（版本号）」后再点开始。"
+                % (status or "未连接"),
+            )
+            return
+        self.root.after(300, self._poll_fast_farm_ready)
+
+    def _start_fast_farm(self, mode: str, content: str, build: str,
+                         auto: bool = False) -> None:
+        if not auto:
+            # 这个小时已经刷够了：直接休息到下一个整点，不再启动脚本
+            daily = self._load_fast_daily()
+            cap_cfg = self._fast_limit_cfg()
+            cap = int(cap_cfg.get("cap") or 0)
+            if (cap_cfg.get("cap_enabled") and cap > 0
+                    and int(daily.get("hour_gold") or 0) >= cap):
+                self._fast_daily = daily
+                self._fast_mode = mode
+                self._fast_content = content
+                self._fast_build = build
+                self._fast_running = False
+                self._fast_resting = True
+                self._fast_auto = False
+                self._fast_restart_at = self._next_hour_epoch()
+                self._fast_elapsed = 0.0
+                self._fast_gold_earned = 0
+                self._fast_gold_last = None
+                self._fast_wood_base = int(
+                    getattr(self.instruction_runner, "fast_wood", 0) or 0
+                )
+                self._fast_wood_last = self._fast_wood_base
+                self._fast_started_at = 0.0
+                self._fast_rate_frozen = False
+                minutes = int(cap_cfg.get("timer_minutes") or 0)
+                self._fast_stop_at = (
+                    time.time() + minutes * 60 if minutes > 0 else 0.0
+                )
+                try:
+                    self.assist_fast_btn.configure(text="停止")
+                except tk.TclError:
+                    pass
+                self.assist_fast_gold_var.set("本轮金币 +0 · 木头 +0")
+                self._refresh_fast_daily_label()
+                self._save_fast_daily()
+                left = max(0, int(round(self._fast_restart_at - time.time())))
+                self.assist_fast_status.set(
+                    "本小时已达上限 %s 金币，休息中；%02d:%02d 后自动继续（点停止可取消）"
+                    % (self._fmt_amount(cap), left // 60, left % 60)
+                )
+                self.append_log("极速快乐：本小时已刷够 %s 金币，等下一个整点自动继续"
+                                % self._fmt_amount(cap))
+                return
+        try:
+            self.instruction_runner.start(
+                "极速快乐·" + ("刷木" if mode == "wood" else "快乐刷金"),
+                content,
+                load_mapping(),
+                build=build,
+                slots={1: content},
+                start_slot=1,
+                silent_slot=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if auto:
+                raise
+            messagebox.showerror("极速快乐", str(exc))
+            return
+        self._fast_running = True
+        self._fast_resting = False
+        self._fast_restart_at = 0.0
+        self._fast_pending = None
+        self._fast_mode = mode
+        self._fast_content = content
+        self._fast_build = build
+        self._fast_auto = bool(auto)
+        self._fast_auto_at = time.monotonic() if auto else 0.0
+        self._fast_started_at = time.monotonic()
+        self._fast_rate_frozen = False
+        if not auto:
+            self._fast_elapsed = 0.0
+            self._fast_gold_earned = 0
+            gold = ((self.assist.state or {}).get("map") or {}).get("gold")
+            try:
+                self._fast_gold_last = int(gold)
+            except (TypeError, ValueError):
+                self._fast_gold_last = None
+            self._fast_wood_base = int(getattr(self.instruction_runner, "fast_wood", 0) or 0)
+            self._fast_wood_last = self._fast_wood_base
+            self._fast_daily = self._load_fast_daily()
+            minutes = int(self._fast_limit_cfg().get("timer_minutes") or 0)
+            self._fast_stop_at = time.time() + minutes * 60 if minutes > 0 else 0.0
+            self._refresh_fast_daily_label()
+            self.assist_fast_gold_var.set("本轮金币 +0 · 木头 +0")
+            if minutes > 0:
+                self.append_log("极速快乐：定时 %d 分钟后停止" % minutes)
+        self.assist_fast_btn.configure(text="停止")
+        try:
+            self.assist_fast_mode_box.configure(state=tk.DISABLED)
+        except tk.TclError:
+            pass
+        cap_cfg = self._fast_limit_cfg()
+        cap = int(cap_cfg.get("cap") or 0)
+        hour_gold = int((self._fast_daily or {}).get("hour_gold") or 0)
+        status = "运行中：" + ("刷木" if mode == "wood" else "快乐刷金")
+        if cap_cfg.get("cap_enabled") and cap > 0:
+            status += " · 本小时 %s/%s 金币" % (self._fmt_amount(hour_gold),
+                                              self._fmt_amount(cap))
+        self.assist_fast_status.set(status)
+        self.append_log("已开始：极速快乐 · " + ("刷木" if mode == "wood" else "快乐刷金"))
+
+    def _enter_fast_rest(self, cap: int) -> None:
+        """本小时金币封顶：停脚本，休息到下一个整点自动继续。"""
+        try:
+            self.instruction_runner.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        self._finish_fast_rate()
+        self._fast_started_at = 0.0
+        self._fast_running = False
+        self._fast_resting = True
+        self._fast_restart_at = self._next_hour_epoch()
+        self._fast_auto = False
+        try:
+            self.assist_fast_btn.configure(text="停止")
+        except tk.TclError:
+            pass
+        self._save_fast_daily()
+        left = max(0, int(round(self._fast_restart_at - time.time())))
+        self.assist_fast_status.set(
+            "本小时已达上限 %s 金币，休息中；%02d:%02d 后自动继续（点停止可取消）"
+            % (self._fmt_amount(cap), left // 60, left % 60)
+        )
+        self.append_log(
+            "极速快乐：本小时金币达到 %s，休息到 %s 自动继续"
+            % (self._fmt_amount(cap),
+               time.strftime("%H:%M", time.localtime(self._fast_restart_at)))
+        )
+
+    def _restart_fast_farm(self) -> None:
+        """整点到了：用上次的脚本和模式自动重新开始。"""
+        content = str(getattr(self, "_fast_content", "") or "")
+        build = str(getattr(self, "_fast_build", "") or "")
+        mode = str(getattr(self, "_fast_mode", "") or "gold")
+        self._fast_resting = False
+        if not content or not build:
+            self._stop_fast_farm_hard("整点自动继续失败：脚本或版本丢失，已停止")
+            return
+        try:
+            if not self.assist.running:
+                try:
+                    self.start_assist()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._start_fast_farm(mode, content, build, auto=True)
+            self.append_log("极速快乐：整点已到，自动继续")
+        except Exception as exc:  # noqa: BLE001
+            self._fast_resting = True
+            self._fast_restart_at = time.time() + 30
+            self.assist_fast_status.set("整点自动继续失败：%s；30 秒后重试" % exc)
+
+    def _stop_fast_farm_hard(self, message: str) -> None:
+        """彻底停止：手动停止 / 定时到点 / 出错，都不会再自动继续。"""
+        try:
+            self.instruction_runner.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        self._finish_fast_rate()
+        self._fast_started_at = 0.0
+        self._fast_running = False
+        self._fast_resting = False
+        self._fast_auto = False
+        self._fast_restart_at = 0.0
+        self._fast_stop_at = 0.0
+        try:
+            self.assist_fast_btn.configure(text="开始")
+            self.assist_fast_mode_box.configure(state="readonly")
+        except tk.TclError:
+            pass
+        self.assist_fast_status.set(message)
+        self._save_fast_daily()
+        self.append_log("极速快乐：" + message)
+
+    def _update_fast_farm_stats(self) -> None:
+        resting = bool(getattr(self, "_fast_resting", False))
+        if not getattr(self, "_fast_running", False) and not resting:
+            return
+        now_wall = time.time()
+        # 1) 定时停止：运行中、休息中都算
+        stop_at = float(getattr(self, "_fast_stop_at", 0) or 0)
+        if stop_at and now_wall >= stop_at:
+            self._stop_fast_farm_hard("定时到点，已停止")
+            return
+        # 2) 小时统计：跨整点就把本小时金币清零
+        today = time.strftime("%Y-%m-%d")
+        hour_key = time.strftime("%Y-%m-%d %H")
+        if str((self._fast_daily or {}).get("date") or "") != today:
+            self._fast_daily = {
+                "date": today, "gold": 0, "wood": 0,
+                "hour_key": hour_key, "hour_gold": 0,
+            }
+        elif str((self._fast_daily or {}).get("hour_key") or "") != hour_key:
+            self._fast_daily["hour_key"] = hour_key
+            self._fast_daily["hour_gold"] = 0
+        # 3) 休息中：等下一个整点自动继续
+        if resting:
+            restart_at = float(getattr(self, "_fast_restart_at", 0) or 0)
+            if now_wall >= restart_at:
+                self._restart_fast_farm()
+            else:
+                left = max(0, int(round(restart_at - now_wall)))
+                cap = int(self._fast_limit_cfg().get("cap") or 0)
+                self.assist_fast_status.set(
+                    "本小时已达上限 %s 金币，休息中；%02d:%02d 后自动继续（点停止可取消）"
+                    % (self._fmt_amount(cap), left // 60, left % 60)
+                )
+            return
+        if not self.instruction_runner.running:
+            self._finish_fast_rate()
+            self._fast_started_at = 0.0
+            self._fast_running = False
+            # 刚自动继续就掉了（游戏没连上/脚本报错）：先重试，不要直接结束
+            if getattr(self, "_fast_auto", False) and (
+                time.monotonic() - float(getattr(self, "_fast_auto_at", 0) or 0) < 30.0
+            ):
+                self._fast_resting = True
+                self._fast_restart_at = time.time() + 30
+                self.assist_fast_status.set("自动继续失败：游戏页未连接，30 秒后重试")
+                self.append_log("极速快乐：自动继续失败，30 秒后重试")
+                return
+            self._fast_stop_at = 0.0
+            try:
+                self.assist_fast_btn.configure(text="开始")
+                self.assist_fast_mode_box.configure(state="readonly")
+            except tk.TclError:
+                pass
+            self.assist_fast_status.set("已停止")
+            self._save_fast_daily()
+            return
+        state = self.assist.state or {}
+        gold = (state.get("map") or {}).get("gold")
+        try:
+            gold = int(gold)
+        except (TypeError, ValueError):
+            gold = None
+        if gold is not None:
+            if self._fast_gold_last is None:
+                self._fast_gold_last = gold
+            elif gold > self._fast_gold_last:
+                gain = gold - self._fast_gold_last
+                self._fast_gold_earned += gain
+                self._fast_daily["gold"] = int(self._fast_daily.get("gold") or 0) + gain
+                self._fast_daily["hour_gold"] = (
+                    int(self._fast_daily.get("hour_gold") or 0) + gain
+                )
+                self._fast_gold_last = gold
+            else:
+                self._fast_gold_last = gold
+        wood = int(getattr(self.instruction_runner, "fast_wood", 0) or 0)
+        if wood > int(self._fast_wood_last or 0):
+            add = wood - int(self._fast_wood_last or 0)
+            self._fast_daily["wood"] = int(self._fast_daily.get("wood") or 0) + add
+            self._fast_wood_last = wood
+        wood_earned = max(0, wood - int(self._fast_wood_base or 0))
+        self.assist_fast_gold_var.set(
+            "本轮金币 +%s · 木头 +%s"
+            % (self._fmt_amount(self._fast_gold_earned), wood_earned)
+        )
+        self._refresh_fast_daily_label()
+        active = float(self._fast_elapsed or 0)
+        if self._fast_started_at:
+            active += max(0.0, time.monotonic() - float(self._fast_started_at))
+        self._update_fast_rate(active, wood_earned)
+        now_save = time.monotonic()
+        if now_save - float(self._fast_save_at or 0) >= 5.0:
+            self._fast_save_at = now_save
+            self._save_fast_daily()
+        # 4) 每小时金币上限：到了就休息到下一个整点
+        cap_cfg = self._fast_limit_cfg()
+        cap = int(cap_cfg.get("cap") or 0)
+        cap_on = bool(cap_cfg.get("cap_enabled")) and cap > 0
+        hour_gold = int(self._fast_daily.get("hour_gold") or 0)
+        label = "刷木" if self._fast_mode == "wood" else "快乐刷金"
+        status = "运行中：%s" % label
+        if cap_on:
+            status += " · 本小时 %s/%s 金币" % (
+                self._fmt_amount(hour_gold), self._fmt_amount(cap)
+            )
+        stop_at = float(getattr(self, "_fast_stop_at", 0) or 0)
+        if stop_at:
+            left = max(0, int(round(stop_at - now_wall)))
+            status += " · 定时剩 %d:%02d" % (left // 60, left % 60)
+        status += " · 今日 %s" % self._fmt_amount(self._fast_daily.get("gold") or 0)
+        self.assist_fast_status.set(status)
+        if cap_on and hour_gold >= cap:
+            self._enter_fast_rest(cap)
+
     def _update_assist_labels(self) -> None:
         state = self.assist.state or {}
         if not state:
@@ -4929,13 +5820,22 @@ class AppUI:
         self.assist_fog_status.set(str(fog.get("reason") or ""))
 
         green, green_gem, gold = self.assist.display_stats()
-        self.assist_green_var.set(f"已领 {green} 个红包 · {green_gem} 绿钻")
+        red_mode = str((red or {}).get("mode") or "zz")
+        if red_mode == "bk":
+            # 百氪风格：用「本日领取次数 / 本日增加钻石」两栏
+            self.assist_green_var.set(f"本日领取 {green} 次 · 钻石 +{green_gem}")
+        else:
+            self.assist_green_var.set(f"已领 {green} 个红包 · {green_gem} 绿钻")
         build = str(state.get("build") or "")
         self.assist_gold_var.set("BOSS 金币 " + str(gold))
 
     def _tick_assist(self) -> None:
         try:
             self._update_assist_labels()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._update_fast_farm_stats()
         except Exception:  # noqa: BLE001
             pass
         # 看门狗：连接线程万一意外退出，这里自动接上，界面不会一直卡在旧状态

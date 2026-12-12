@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 227
+RUNTIME_VERSION = 233
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 227
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 227;
+  const VERSION = 233;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -76,6 +76,19 @@ RUNTIME_JS = r"""
                               // 实测聊天共 3 个频道 —— 世界 world_*、跨服 cross_*、公会 guild_*
   const RED_SEEN_MAX = 600;   // 已处理红包 id 的缓存上限，超出就丢掉已经滚出窗口的旧记录
   const RED_STORE_KEY = 'zz_red_daily';  // 今日红包数/绿钻存在页面里，刷新页面不清零
+
+  // ---- 百氪风格实现（第二套，界面二选一） ----
+  // 目标：结构尽量贴近 gua1 的 BL_APP_SETTINGS.redPacketStats（date/claimCount/diamonds），
+  // 逻辑更简单：事件优先 + 50ms 轮询、单并发、固定间隔、303005 直接暂停不重试。
+  const BK_TICK_MS = 50;             // 兜底轮询间隔
+  const BK_CLAIM_GAP_MS = 30;        // 两次领取之间的间隔（参考工具同款）
+  const BK_MAX_INFLIGHT = 2;         // 最多同时两个请求在飞，不等待回包
+  const BK_CLAIM_TIMEOUT_MS = 2000;  // 领取一直没回音就按失败收尾
+  const BK_SLOW_MS = 3000;           // 303005 后暂停多久
+  const BK_SEEN_MAX = 600;           // 已处理红包 id 上限
+  const BK_STORE_KEY = 'bk_red_packet_daily';  // {date, claimCount, diamonds}
+  // 领取请求是从哪套实现发出的：切模式后迟到的回包别记到另一套统计里
+  const redRequestMode = new WeakMap();
 
   const MAPPING = window.__zzAssistMapping || { builds: {} };
 
@@ -153,12 +166,16 @@ RUNTIME_JS = r"""
       enabled: false, reason: '尚未开启', today: 0, date: '', claimed: 0, failed: 0,
       pending: 0, seen: Object.create(null), lastAt: 0, available: false,
       tickMs: 20, gapMs: 0, nextClaimAt: 0,
+      // 当前实现：zz=本家（精确统计）/ bk=百氪风格（简化统计）
+      mode: 'zz',
+      // onReceive 兜底包装是否已挂（切换实现时要还原）
+      receiveHooked: false,
       // 事件订阅：event=true 表示已经挂到游戏事件总线，轮询只做兜底
       event: false, eventAt: 0, eventCount: 0, eventMiss: 0,
       newCount: 0, openCount: 0, eventPackets: 0, eventClaimable: 0,
       eventQueued: 0, eventClaimed: 0,
       // 领取队列：事件只入队，pump 按服务器频率逐个发
-      queue: [], pumpTimer: 0, slowUntil: 0, slowGap: 0,
+      queue: [], pumpTimer: 0, slowUntil: 0, slowGap: 0, slowStreak: 0,
       busApi: null, subToken: '', handlers: null, owner: null,
       cacheKey: '', limitFields: null, limitReason: '',
       // 聊天签名缓存：频道列表没变化时不再重复扫 300 条
@@ -175,6 +192,19 @@ RUNTIME_JS = r"""
       // 正在领取的红包详情：回包没带金额时，靠它稍后从缓存里补一次
       infos: Object.create(null),
       lastAmount: 0, amountError: '',
+    },
+    // 百氪风格红包：独立计数/去重/队列，不和本家实现共用 today/green
+    bkRed: {
+      enabled: false, reason: '尚未开启', date: '', claimCount: 0, diamonds: 0,
+      exact: 0, exactCount: 0, greenSeen: null,
+      seen: Object.create(null), claims: Object.create(null),
+      credit: Object.create(null), infos: Object.create(null),
+      queue: [], pending: 0, pumpTimer: 0, lastAt: 0, nextClaimAt: 0,
+      slowUntil: 0, lastCode: 0, failReason: '', failed: 0,
+      event: false, eventCount: 0, eventClaimed: 0,
+      handlers: null, owner: null, busApi: null, subToken: '',
+      receiveHooked: false, cacheKey: '', limitFields: null, nextCacheAt: 0,
+      hookId: '', lastAmount: 0, amountError: '',
     },
     gold: { today: 0, date: '' },
     // 公会情报：查询我方/敌方据点驻守成员与三队总战力。
@@ -443,7 +473,10 @@ RUNTIME_JS = r"""
     }
 
     state.ctx = { map, reg, redPacket, chat, hub, redCfg, chatCfg };
-    try { installRedHooks(); } catch (_) { /* 钩子失败不影响轮询兜底 */ }
+    try {
+      if (state.red.mode === 'bk') installBkHooks();
+      else installRedHooks();
+    } catch (_) { /* 钩子失败不影响轮询兜底 */ }
     return state.ctx;
   }
 
@@ -550,12 +583,30 @@ RUNTIME_JS = r"""
       if (!data || typeof data !== 'object') return 0;
       const day = String(data.date || '');
       if (day && day !== today()) return 0;
+      const mode = data.mode === 'bk' ? 'bk' : 'zz';
+      // 只灌当前实现的统计，避免把另一套的数字混进来
+      if (mode !== state.red.mode) return 0;
       const count = Math.max(0, Number(data.count) || 0);
+      const green = Math.max(0, Number(data.green) || 0);
+
+      if (mode === 'bk') {
+        bkRollDay();
+        let changed = 0;
+        if (count > state.bkRed.claimCount) { state.bkRed.claimCount = count; changed = 1; }
+        if (green > state.bkRed.diamonds) { state.bkRed.diamonds = green; changed = 1; }
+        if (changed) bkSaveDay();
+        if (state.red.enabled && state.red.mode === 'bk') {
+          state.bkRed.reason = '今日已领 ' + state.bkRed.claimCount
+            + ' 个红包 · ' + bkDisplayGreen() + ' 钻石';
+        }
+        return changed;
+      }
+
       rollRedDay();
       let changed = 0;
       if (count > state.red.today) { state.red.today = count; changed = 1; }
       if (changed) saveRedDay();
-      if (state.red.enabled) {
+      if (state.red.enabled && state.red.mode === 'zz') {
         state.red.reason = '今日已领 ' + state.red.today + ' 个红包 · ' + redGreenValue() + ' 绿钻';
       }
       return changed;
@@ -886,13 +937,22 @@ RUNTIME_JS = r"""
       }
       state.red.reason = '今日已领 ' + state.red.today + ' 个红包 · ' + redGreenValue() + ' 绿钻';
     };
-    const finish = ok => {
+    const finish = (ok, terminal) => {
       if (settled) return;
       settled = true;
       if (state.red.claims[id] === finish) delete state.red.claims[id];
       state.red.pending = Math.max(0, state.red.pending - 1);
-      if (ok) success();
-      else retryRed(id);
+      if (ok) {
+        success();
+      } else if (terminal) {
+        // 服务器明确返回失败（已领完/已领过/无效/太快）：重试只会白耗限流额度
+        state.red.seen[id] = -1;
+        state.red.failed += 1;
+        delete state.red.retry[id];
+        if (state.red.skipRetry) delete state.red.skipRetry[id];
+      } else {
+        retryRed(id);
+      }
       schedulePump(0);
     };
     state.red.claims[id] = finish;
@@ -904,7 +964,7 @@ RUNTIME_JS = r"""
       const settleValue = value => {
         const verdict = claimVerdict(value);
         if (verdict === true) finish(true);
-        else if (verdict === false) finish(false);
+        else if (verdict === false) finish(false, true);
         // null：返回值看不出来，交给 send 包装里的真实响应码
       };
       if (done && typeof done.then === 'function') {
@@ -916,13 +976,17 @@ RUNTIME_JS = r"""
       setTimeout(() => finish(false), CLAIM_TIMEOUT_MS);
     } catch (cause) {
       state.red.reason = '领取调用失败：' + msgOf(cause);
-      finish(false);
+      finish(false, true);
     }
   }
 
   /** 事件/轮询只负责把红包放进队列；真正发请求由 pumpClaims 按频率控制。 */
-  function requestClaim(info, fromEvent) {
-    if (!state.red.enabled) return false;
+  function requestClaim(info, fromEvent, urgent) {
+    if (!state.red.enabled || state.red.mode !== 'zz') return false;
+    if (redAtDailyLimit()) {
+      state.red.reason = '今日红包已达上限，等待次日恢复';
+      return false;
+    }
     const id = packetId(info);
     if (!id) return false;
     const known = state.red.seen[id];
@@ -933,7 +997,10 @@ RUNTIME_JS = r"""
       if (item && item.id === id) return false;
     }
     if (queue.length >= CLAIM_QUEUE_MAX) return false;
-    queue.push({ info, id, fromEvent: !!fromEvent, at: now() });
+    const item = { info, id, fromEvent: !!fromEvent, urgent: !!urgent, at: now() };
+    // 新包事件优先插到队首：别让聊天缓存里的老包先把限流额度吃掉
+    if (urgent) queue.unshift(item);
+    else queue.push(item);
     if (fromEvent) state.red.eventQueued += 1;
     schedulePump(0);
     return true;
@@ -949,7 +1016,7 @@ RUNTIME_JS = r"""
 
   /** 按「并发上限 + 请求间隔」把队列里的红包发出去；遇到 303005 自动降速。 */
   function pumpClaims() {
-    if (!state.red.enabled) return;
+    if (!state.red.enabled || state.red.mode !== 'zz') return;
     const queue = state.red.queue || (state.red.queue = []);
     if (!queue.length) return;
     const slow = now() < (state.red.slowUntil || 0);
@@ -962,7 +1029,9 @@ RUNTIME_JS = r"""
       return;
     }
     const nowMs = now();
-    if (nowMs < (state.red.nextClaimAt || 0)) {
+    // 新包事件优先：不等上一个包的间隔，立刻发（但仍受并发上限和降速约束）
+    const urgentFirst = !slow && !!(queue[0] && queue[0].urgent);
+    if (!urgentFirst && nowMs < (state.red.nextClaimAt || 0)) {
       schedulePump(Math.max(5, state.red.nextClaimAt - nowMs));
       return;
     }
@@ -973,14 +1042,17 @@ RUNTIME_JS = r"""
       if (!id || state.red.claims[id]) continue;
       const known = state.red.seen[id];
       if (known !== undefined && known !== -2) continue;
-      let status = -1;
-      try {
-        status = Number(state.ctx.redPacket[state.ctx.redCfg.status](item.info));
-      } catch (_) { continue; }
-      const claimable = Number((state.ctx.map.statusCodes || {}).claimable);
-      if (status !== claimable) {
-        if (status === 2 || status === 3 || status === 4) state.red.seen[id] = status;
-        continue;
+      // 事件里的新包不查状态：状态缓存可能还没更新，查一次就可能错过
+      if (!item.urgent) {
+        let status = -1;
+        try {
+          status = Number(state.ctx.redPacket[state.ctx.redCfg.status](item.info));
+        } catch (_) { continue; }
+        const claimable = Number((state.ctx.map.statusCodes || {}).claimable);
+        if (status !== claimable) {
+          if (status === 2 || status === 3 || status === 4) state.red.seen[id] = status;
+          continue;
+        }
       }
       state.red.seen[id] = 9;
       state.red.lastAt = nowMs;
@@ -1213,7 +1285,7 @@ RUNTIME_JS = r"""
 
   /** 事件/缓存路径的统一领取入口：自己查状态、自己触发，不受全局轮询拖累。 */
   function claimPacketNow(info, fromEvent) {
-    if (!state.red.enabled) return false;
+    if (!state.red.enabled || state.red.mode !== 'zz') return false;
     const ctx = state.ctx;
     if (!ctx) return false;
     const packet = redValidPacket(info);
@@ -1242,7 +1314,7 @@ RUNTIME_JS = r"""
   /** 扫描游戏自己的红包通知缓存：开启、领取列表更新时补扫，避免漏掉聊天列表更新前的包。 */
   function scanRedCache() {
     const ctx = state.ctx;
-    if (!ctx || !state.red.enabled) return 0;
+    if (!ctx || !state.red.enabled || state.red.mode !== 'zz') return 0;
     const key = state.red.cacheKey;
     if (!key) return 0;
     let cache = null;
@@ -1271,14 +1343,34 @@ RUNTIME_JS = r"""
     state.red.handlers = null;
     state.red.event = false;
     state.red.subToken = '';
+    // onReceive 兜底包装只属于当前实现，切走时还原，避免另一套装不上
+    if (state.red.receiveHooked && ctx && ctx.redCfg && ctx.redPacket) {
+      try {
+        const recv = ctx.redCfg.onReceive;
+        if (recv && ctx.redPacket.__zzOrigRecv) {
+          ctx.redPacket[recv] = ctx.redPacket.__zzOrigRecv;
+          ctx.redPacket.__zzOrigRecv = null;
+        }
+      } catch (_) { /* ignore */ }
+    }
+    state.red.receiveHooked = false;
+    state.red.claims = Object.create(null);
+    state.red.pending = 0;
     if (state.red.pumpTimer) {
       try { clearTimeout(state.red.pumpTimer); } catch (_) { /* ignore */ }
       state.red.pumpTimer = 0;
     }
     if (state.red.queue) state.red.queue.length = 0;
+    try { stopBkEvents(); } catch (_) { /* ignore */ }
   }
 
   function tickRed(force) {
+    if (state.red.mode === 'bk') {
+      try { tickBkRed(force); } catch (cause) {
+        state.bkRed.reason = '红包异常：' + msgOf(cause);
+      }
+      return;
+    }
     rollRedDay();
     if (!state.red.enabled || !state.ready) return;
     if (state.red.greenUntil && now() < state.red.greenUntil) syncRedGreen();
@@ -1342,7 +1434,9 @@ RUNTIME_JS = r"""
       clearInterval(state.redTimer);
       state.redTimer = 0;
     }
-    const ms = Math.max(10, Math.min(1000, Number(state.red.tickMs) || 20));
+    const ms = state.red.mode === 'bk'
+      ? BK_TICK_MS
+      : Math.max(5, Math.min(50, Number(state.red.tickMs) || 20));
     state.redTimer = setInterval(() => {
       if (!state.red.enabled || !state.ready) return;
       try { tickRed(); } catch (cause) { state.red.reason = '红包异常：' + msgOf(cause); }
@@ -1366,6 +1460,105 @@ RUNTIME_JS = r"""
       try { tickRevive(); } catch (cause) { state.revive.reason = '复活异常：' + msgOf(cause); }
     }, ms);
     if (window.__zzAssist) window.__zzAssist.__reviveTimer = state.reviveTimer;
+  }
+
+  /**
+   * 领取请求的 send 包装：本家和百氪风格共用，按 claims 表分发。
+   * 只装一次，避免切实现时包了两层。
+   */
+  function ensureRedSendHook() {
+    const ctx = state.ctx;
+    if (!ctx || !ctx.redPacket || !ctx.redCfg) return;
+    const svc = ctx.redPacket;
+    const send = ctx.redCfg.send;
+    if (!send || typeof svc[send] !== 'function' || svc.__zzOrigSend) return;
+    const origSend = svc[send];
+    svc.__zzOrigSend = origSend;
+    svc[send] = function (request) {
+      const promise = origSend.apply(this, arguments);
+      try {
+        const fields = ctx.redCfg.fields || {};
+        const respCfg = ctx.redCfg.response || {};
+        // 领取请求是带「红包编号/频道/类型」的请求；详情请求没有类型字段，排除掉
+        if (promise && typeof promise.then === 'function'
+          && request && request[fields.id] !== undefined
+          && request[fields.type] !== undefined) {
+          const claimId = String(request[fields.id]);
+          // 发请求时记下是哪套实现，切模式后迟到的回包也不会串到另一套统计
+          let sentMode = state.bkRed.claims[claimId] ? 'bk'
+            : (state.red.claims[claimId] ? 'zz' : '');
+          try { if (sentMode) redRequestMode.set(request, sentMode); } catch (_) { /* ignore */ }
+          promise.then(resp => {
+            const wrap = resp && respCfg.wrapper ? resp[respCfg.wrapper] : null;
+            const code = wrap && respCfg.code ? Number(wrap[respCfg.code]) : null;
+            let mode = '';
+            try { mode = redRequestMode.get(request) || ''; } catch (_) { /* ignore */ }
+            if (!mode) mode = state.red.mode;   // 手动领取：按当前实现记账
+
+            // 百氪风格：只管自己的 claims 表
+            if (mode === 'bk') {
+              const bkFinish = state.bkRed.claims[claimId];
+              if (code !== null && code !== 0) {
+                if (bkFinish) {
+                  state.bkRed.lastCode = code;
+                  state.bkRed.failReason = '领取失败：服务器返回 ' + code;
+                  if (Number(code) === 303005) {
+                    state.bkRed.slowUntil = now() + BK_SLOW_MS;
+                    state.bkRed.reason = '服务器提示操作太快，已暂停 '
+                      + Math.round(BK_SLOW_MS / 1000) + ' 秒';
+                  }
+                  bkFinish(false, code);
+                }
+              } else if (bkFinish) {
+                try { bkCreditFromResponse(request, resp); } catch (_) { /* ignore */ }
+                bkFinish(true, 0);
+              } else if (state.red.mode === 'bk') {
+                // 已经停掉但回包才到：仍在百氪风格时才记，避免串到本家
+                try { bkCreditFromResponse(request, resp); } catch (_) { /* ignore */ }
+              }
+              return;
+            }
+
+            // 本家实现：保留原来的精确金额 / 303005 逻辑
+            const finish = state.red.claims[claimId];
+            if (code !== null && code !== 0) {
+              state.red.lastCode = code;
+              state.red.lastFailId = claimId;
+              state.red.failReason = '领取失败：服务器返回 ' + code;
+              if (Number(code) === 303005) {
+                const streak = Math.min(10, (state.red.slowStreak || 0) + 1);
+                state.red.slowStreak = streak;
+                const gap = Math.min(400, CLAIM_SLOW_GAP_MS + (streak - 1) * 60);
+                state.red.slowUntil = now() + Math.min(20000, CLAIM_SLOW_MS + (streak - 1) * 2500);
+                state.red.slowGap = gap;
+                state.red.reason = '服务器提示操作太快，已自动降速（' + gap + 'ms，这个包不重试）';
+              }
+              // 服务器明确失败（已领完/已领过/无效/太快）都不重试，避免白耗限流额度
+              if (finish) finish(false, true);
+            } else {
+              state.red.slowStreak = Math.max(0, (state.red.slowStreak || 0) - 1);
+              // 已经切到百氪风格时，迟到的本家回包不要再记到本家统计里
+              if (state.red.mode === 'zz') {
+                creditFromClaimResponse(request, resp);
+              }
+              if (finish) finish(true);
+            }
+          }, () => {
+            let mode = '';
+            try { mode = redRequestMode.get(request) || ''; } catch (_) { /* ignore */ }
+            if (!mode) mode = state.red.mode;
+            if (mode === 'bk') {
+              state.bkRed.failReason = '领取请求失败（网络）';
+              if (state.bkRed.claims[claimId]) state.bkRed.claims[claimId](false, 0);
+              return;
+            }
+            state.red.failReason = '领取请求失败（网络）';
+            if (state.red.claims[claimId]) state.red.claims[claimId](false);
+          });
+        }
+      } catch (_) { /* ignore */ }
+      return promise;
+    };
   }
 
   /**
@@ -1410,50 +1603,8 @@ RUNTIME_JS = r"""
         svc.__zzOrigSend = null;
       }
 
-      // send 包装只装一次，用来识别领取失败 / 统计精确金额。
-      const send = ctx.redCfg.send;
-      if (send && typeof svc[send] === 'function' && !svc.__zzOrigSend) {
-        const origSend = svc[send];
-        svc.__zzOrigSend = origSend;
-        svc[send] = function (request) {
-          const promise = origSend.apply(this, arguments);
-          try {
-            const fields = ctx.redCfg.fields || {};
-            const respCfg = ctx.redCfg.response || {};
-            // 领取请求是带「红包编号/频道/类型」的请求；详情请求没有类型字段，排除掉
-            if (promise && typeof promise.then === 'function'
-              && request && request[fields.id] !== undefined
-              && request[fields.type] !== undefined) {
-              const claimId = String(request[fields.id]);
-              const finish = state.red.claims[claimId];
-              promise.then(resp => {
-                const wrap = resp && respCfg.wrapper ? resp[respCfg.wrapper] : null;
-                const code = wrap && respCfg.code ? Number(wrap[respCfg.code]) : null;
-                if (code !== null && code !== 0) {
-                  state.red.lastCode = code;
-                  state.red.lastFailId = claimId;
-                  state.red.failReason = '领取失败：服务器返回 ' + code;
-                  if (Number(code) === 303005) {
-                    state.red.slowUntil = now() + CLAIM_SLOW_MS;
-                    state.red.slowGap = CLAIM_SLOW_GAP_MS;
-                    state.red.skipRetry = state.red.skipRetry || Object.create(null);
-                    state.red.skipRetry[claimId] = 1;
-                    state.red.reason = '服务器提示操作太快，已自动降速（这个包不重试）';
-                  }
-                  if (finish) finish(false);
-                } else {
-                  creditFromClaimResponse(request, resp);
-                  if (finish) finish(true);
-                }
-              }, () => {
-                state.red.failReason = '领取请求失败（网络）';
-                if (finish) finish(false);
-              });
-            }
-          } catch (_) { /* ignore */ }
-          return promise;
-        };
-      }
+      // send 包装只装一次，用来识别领取失败 / 统计精确金额（两套实现共用）。
+      ensureRedSendHook();
 
       // ---- 优先：直接订阅游戏事件总线（NHJB.IZBA / KCAR.NENM ...） ----
       let subscribed = state.red.event && state.red.subToken === token;
@@ -1474,6 +1625,15 @@ RUNTIME_JS = r"""
               return;
             }
             state.red.eventPackets += 1;
+            // 新包事件优先：聊天/状态缓存可能还没刷新，等状态再查就已经被抢完了。
+            // 用聊天消息自带的发送时间（00879 是 ETHD，毫秒）判断是不是刚发出来的包；
+            // 老事件仍然走状态检查，避免白白消耗服务器限流额度。
+            const sentAt = Number(notification && notification.ETHD) || 0;
+            const fresh = sentAt > 0 && Math.abs(Date.now() - sentAt) <= 4000;
+            if (fresh) {
+              state.red.eventClaimable += 1;
+              if (requestClaim(packet, true, true)) return;
+            }
             if (claimPacketNow(packet, true)) return;
             // 事件先到、状态/聊天还没同步时，短延迟让轮询补一次
             setTimeout(() => { try { tickRed(true); } catch (_) { /* ignore */ } }, 30);
@@ -1524,6 +1684,7 @@ RUNTIME_JS = r"""
             } catch (_) { /* ignore */ }
             return result;
           };
+          state.red.receiveHooked = true;
 
           // 事件总线可能已经保存了旧函数引用，重跑一次服务自己的注册方法。
           try {
@@ -1542,6 +1703,530 @@ RUNTIME_JS = r"""
 
       svc.__zzRedHookId = token;
       state.red.hookId = token;
+      try { resetRedTimer(); } catch (_) { /* ignore */ }
+    } catch (_) { /* 钩子失败不影响轮询兜底 */ }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 三·B、百氪风格红包（第二套实现）
+   *
+   * 和本家实现的区别：
+   *   * 统计只存 {date, claimCount, diamonds}，结构对齐 gua1 的 redPacketStats；
+   *   * 事件优先 + 50ms 轮询，单并发、固定 50ms 间隔；
+   *   * 遇到 303005 直接暂停 3 秒，这个包不重试；
+   *   * 不做指数退避、不做精确金额重算（回包有金额就记，没有就用余额增量兜底）。
+   * ------------------------------------------------------------------ */
+
+  function bkDisplayGreen() {
+    return Math.max(0, Number(state.bkRed.diamonds) || 0);
+  }
+
+  function bkSaveDay() {
+    try {
+      localStorage.setItem(BK_STORE_KEY, JSON.stringify({
+        date: state.bkRed.date || today(),
+        claimCount: Math.max(0, Number(state.bkRed.claimCount) || 0),
+        diamonds: Math.max(0, Math.round(bkDisplayGreen())),
+      }));
+    } catch (_) { /* 隐私模式写不进去就只记内存 */ }
+  }
+
+  function bkLoadDay() {
+    const day = today();
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(BK_STORE_KEY) || 'null'); } catch (_) { saved = null; }
+    const sameDay = saved && saved.date === day;
+    state.bkRed.date = day;
+    state.bkRed.claimCount = sameDay ? Math.max(0, Number(saved.claimCount) || 0) : 0;
+    state.bkRed.diamonds = sameDay ? Math.max(0, Number(saved.diamonds) || 0) : 0;
+    // 精确金额没有落盘，跨天/刷新后先按总额显示，后续领到回包再覆盖
+    state.bkRed.exact = 0;
+    state.bkRed.exactCount = 0;
+    state.bkRed.greenSeen = greenBalance();
+    bkSaveDay();
+    if (state.red.enabled && state.red.mode === 'bk') {
+      state.bkRed.reason = '今日已领 ' + state.bkRed.claimCount
+        + ' 个红包 · ' + bkDisplayGreen() + ' 钻石';
+    }
+  }
+
+  function bkRollDay() {
+    if (state.bkRed.date !== today()) bkLoadDay();
+  }
+
+  /** 按红包编号记一次精确金额（同一个包只记一次）。 */
+  function bkCredit(id, amount) {
+    if (!id) return 0;
+    const credit = state.bkRed.credit || (state.bkRed.credit = Object.create(null));
+    if (credit[id]) return 0;
+    const value = Number(amount);
+    if (!Number.isFinite(value) || value < 0) return 0;
+    credit[id] = 1;
+    bkRollDay();
+    state.bkRed.exact = Math.max(0, Number(state.bkRed.exact || 0) + value);
+    state.bkRed.exactCount = Math.max(0, Number(state.bkRed.exactCount || 0) + 1);
+    // 累加而不是覆盖：刷新页面后 exact 会清零，但 diamonds 里已经有今天的历史总额
+    state.bkRed.diamonds = Math.max(0, Number(state.bkRed.diamonds || 0) + value);
+    state.bkRed.lastAmount = value;
+    bkSaveDay();
+    if (state.red.enabled && state.red.mode === 'bk') {
+      state.bkRed.reason = '今日已领 ' + state.bkRed.claimCount
+        + ' 个红包 · ' + bkDisplayGreen() + ' 钻石';
+    }
+    return value;
+  }
+
+  /** 领取回包里找自己那一行的金额；找不到就等余额增量兜底。 */
+  function bkClaimRow(id, resp) {
+    try {
+      const fields = (state.ctx.redCfg && state.ctx.redCfg.fields) || {};
+      const infoKey = fields.claimInfo || 'CZGN';
+      const listKey = fields.claimList || 'JWTZ';
+      const fromResp = resp && resp[infoKey];
+      if (fromResp && Array.isArray(fromResp[listKey])) {
+        const row = selfClaimRow(fromResp);
+        if (row) return row;
+      }
+      const cached = state.bkRed.infos && state.bkRed.infos[id];
+      if (cached && Array.isArray(cached[listKey])) {
+        const row = selfClaimRow(cached);
+        if (row) return row;
+      }
+      const fresh = freshClaimInfo(id);
+      return fresh ? selfClaimRow(fresh) : null;
+    } catch (_) { return null; }
+  }
+
+  function bkCreditFromResponse(request, resp) {
+    try {
+      const fields = (state.ctx.redCfg && state.ctx.redCfg.fields) || {};
+      const id = String(request[fields.id || 'FDUU']);
+      const row = bkClaimRow(id, resp);
+      if (!row) return 0;
+      const amount = Number(row[fields.claimAmount || 'PHKL']);
+      if (!Number.isFinite(amount)) return 0;
+      return bkCredit(id, amount);
+    } catch (_) { return 0; }
+  }
+
+  /** 没有精确金额时才用绿钻余额增量兜底（和 gua1 的“本日增加钻石”口径接近）。 */
+  function bkSyncGreen() {
+    if (state.bkRed.exactCount > 0) return;
+    const balance = greenBalance();
+    if (balance === null) return;
+    if (state.bkRed.greenSeen === null || balance < state.bkRed.greenSeen) {
+      state.bkRed.greenSeen = balance;
+      return;
+    }
+    const delta = balance - state.bkRed.greenSeen;
+    if (delta <= 0) return;
+    state.bkRed.greenSeen = balance;
+    state.bkRed.diamonds = Math.max(0, Number(state.bkRed.diamonds || 0) + delta);
+    bkSaveDay();
+    if (state.red.enabled && state.red.mode === 'bk') {
+      state.bkRed.reason = '今日已领 ' + state.bkRed.claimCount
+        + ' 个红包 · ' + bkDisplayGreen() + ' 钻石';
+    }
+  }
+
+  function bkAtDailyLimit() {
+    const ctx = state.ctx;
+    const fields = state.bkRed.limitFields;
+    if (!ctx || !fields || !fields.length) return false;
+    for (const key of fields) {
+      try {
+        const value = Number(ctx.redPacket[key]);
+        if (value === 2 || value === 3) {
+          state.bkRed.reason = '今日红包已达上限，等待次日恢复';
+          return true;
+        }
+      } catch (_) { /* ignore */ }
+    }
+    return false;
+  }
+
+  function bkPruneSeen(list) {
+    const seen = state.bkRed.seen;
+    const keys = Object.keys(seen);
+    if (keys.length <= BK_SEEN_MAX) return;
+    const live = Object.create(null);
+    for (const info of list || []) {
+      const id = packetId(info);
+      if (id) live[id] = 1;
+    }
+    for (const id of keys) {
+      if (!live[id]) delete seen[id];
+    }
+    const left = Object.keys(seen);
+    if (left.length > BK_SEEN_MAX) {
+      for (let i = 0; i < left.length - BK_SEEN_MAX; i += 1) delete seen[left[i]];
+    }
+  }
+
+  /**
+   * 事件直达：红包新增事件里直接发领取，不经过 setTimeout 队列。
+   * 这是百氪风格“快”的关键——少一个宏任务，通常省 0–4ms。
+   * 如果已有请求在飞/正在 303005 暂停，仍然退回队列，保证单并发和限速。
+   */
+  function bkClaimDirect(info) {
+    if (!state.red.enabled || state.red.mode !== 'bk') return false;
+    const packet = redValidPacket(info);
+    if (!packet) return false;
+    const id = packetId(packet);
+    if (!id) return false;
+    if (state.bkRed.seen[id] !== undefined || state.bkRed.claims[id]) return false;
+    if (bkAtDailyLimit()) return false;
+    // 第一个事件立刻发；后面的事件遵守 30ms 间隔和 2 并发
+    if (state.bkRed.pending >= BK_MAX_INFLIGHT
+      || (state.bkRed.slowUntil && now() < state.bkRed.slowUntil)
+      || now() < (state.bkRed.nextClaimAt || 0)) {
+      return bkRequestClaim(packet, true);
+    }
+    state.bkRed.pending = 1;
+    state.bkRed.lastAt = now();
+    state.bkRed.nextClaimAt = now() + BK_CLAIM_GAP_MS;
+    bkClaim(packet);
+    return true;
+  }
+
+  /** 事件/轮询只入队；真正发请求由 bkPump 按 50ms 间隔逐个发。 */
+  function bkRequestClaim(info, urgent) {
+    if (!state.red.enabled || state.red.mode !== 'bk') return false;
+    if (bkAtDailyLimit()) return false;
+    const packet = redValidPacket(info);
+    if (!packet) return false;
+    const id = packetId(packet);
+    if (!id) return false;
+    if (state.bkRed.seen[id] !== undefined) return false;
+    if (state.bkRed.claims[id]) return false;
+    const queue = state.bkRed.queue || (state.bkRed.queue = []);
+    for (const item of queue) {
+      if (item && item.id === id) return false;
+    }
+    if (queue.length >= 64) return false;
+    const item = { id, info: packet, urgent: !!urgent, at: now() };
+    if (urgent) queue.unshift(item);
+    else queue.push(item);
+    bkSchedulePump(0);
+    return true;
+  }
+
+  function bkSchedulePump(ms) {
+    if (state.bkRed.pumpTimer) return;
+    state.bkRed.pumpTimer = setTimeout(() => {
+      state.bkRed.pumpTimer = 0;
+      try { bkPump(); } catch (_) { /* ignore */ }
+    }, Math.max(0, Number(ms) || 0));
+  }
+
+  function bkPump() {
+    if (!state.red.enabled || state.red.mode !== 'bk') return;
+    const queue = state.bkRed.queue || (state.bkRed.queue = []);
+    if (!queue.length) return;
+    // 303005 暂停期间不新发；新包留在队首，暂停结束再发
+    if (state.bkRed.slowUntil && now() < state.bkRed.slowUntil) {
+      bkSchedulePump(state.bkRed.slowUntil - now());
+      return;
+    }
+    if (state.bkRed.pending >= BK_MAX_INFLIGHT) {
+      bkSchedulePump(20);
+      return;
+    }
+    const nowMs = now();
+    if (nowMs < (state.bkRed.nextClaimAt || 0)) {
+      bkSchedulePump(Math.max(5, state.bkRed.nextClaimAt - nowMs));
+      return;
+    }
+    while (queue.length && state.bkRed.pending < BK_MAX_INFLIGHT) {
+      const item = queue.shift();
+      if (!item || !item.info) continue;
+      const id = item.id || packetId(item.info);
+      if (!id || state.bkRed.claims[id] || state.bkRed.seen[id] !== undefined) continue;
+      // 事件里的新包不查状态（状态缓存可能还没刷新）；扫描/缓存里的包先查状态
+      if (!item.urgent) {
+        let status = -1;
+        try {
+          status = Number(state.ctx.redPacket[state.ctx.redCfg.status](item.info));
+        } catch (_) { continue; }
+        const claimable = Number((state.ctx.map.statusCodes || {}).claimable);
+        if (status !== claimable) {
+          if (status === 2 || status === 3 || status === 4) state.bkRed.seen[id] = status;
+          continue;
+        }
+      }
+      state.bkRed.pending = 1;
+      state.bkRed.lastAt = nowMs;
+      state.bkRed.nextClaimAt = nowMs + BK_CLAIM_GAP_MS;
+      bkClaim(item.info);
+      break;
+    }
+    if (queue.length) {
+      bkSchedulePump(Math.max(5, (state.bkRed.nextClaimAt || 0) - now()));
+    }
+  }
+
+  function bkResponseCode(resp) {
+    const cfg = (state.ctx && state.ctx.redCfg && state.ctx.redCfg.response) || {};
+    let code = null;
+    try {
+      if (cfg.wrapper && resp && resp[cfg.wrapper]) {
+        code = Number(resp[cfg.wrapper][cfg.code]);
+      }
+      if (!Number.isFinite(code) && resp && resp.code !== undefined) {
+        code = Number(resp.code);
+      }
+    } catch (_) { /* ignore */ }
+    return Number.isFinite(code) ? code : null;
+  }
+
+  function bkClaim(info) {
+    const ctx = state.ctx;
+    const fields = ctx.redCfg.fields || {};
+    const id = packetId(info);
+    if (!id) return;
+    if (state.bkRed.claims[id]) return;
+    state.bkRed.infos[id] = info;
+    let settled = false;
+    const finish = (ok, code) => {
+      if (settled) return;
+      settled = true;
+      if (state.bkRed.claims[id] === finish) delete state.bkRed.claims[id];
+      state.bkRed.pending = Math.max(0, state.bkRed.pending - 1);
+      if (ok) {
+        state.bkRed.seen[id] = 1;
+        bkRollDay();
+        state.bkRed.claimCount += 1;
+        state.bkRed.lastCode = 0;
+        state.bkRed.failReason = '';
+        bkSaveDay();
+        // 回包可能比余额早/晚，隔一会儿再对一次
+        try { bkSyncGreen(); } catch (_) { /* ignore */ }
+        setTimeout(() => { try { bkSyncGreen(); } catch (_) { /* ignore */ } }, 800);
+        setTimeout(() => {
+          try { if (state.bkRed.infos) delete state.bkRed.infos[id]; } catch (_) { /* ignore */ }
+        }, 5000);
+        state.bkRed.reason = '今日已领 ' + state.bkRed.claimCount
+          + ' 个红包 · ' + bkDisplayGreen() + ' 钻石';
+      } else {
+        // 百氪风格不重试：失败/太快都直接放掉，等下一个新包
+        state.bkRed.seen[id] = -1;
+        state.bkRed.failed += 1;
+        state.bkRed.lastCode = Number(code) || 0;
+        state.bkRed.failReason = code
+          ? '领取失败：服务器返回 ' + code
+          : '领取失败';
+        state.bkRed.reason = state.bkRed.failReason;
+      }
+      bkSchedulePump(0);
+    };
+    state.bkRed.claims[id] = finish;
+    try {
+      const done = ctx.redPacket[ctx.redCfg.claim](
+        id, info[fields.channel], info[fields.type], function () {}
+      );
+      if (done && typeof done.then === 'function') {
+        done.then(resp => {
+          if (settled) return;
+          const code = bkResponseCode(resp);
+          if (code === null || code === 0) {
+            try { bkCreditFromResponse({ [fields.id]: id }, resp); } catch (_) { /* ignore */ }
+            finish(true, 0);
+          } else {
+            if (Number(code) === 303005) {
+              state.bkRed.slowUntil = now() + BK_SLOW_MS;
+              state.bkRed.reason = '服务器提示操作太快，已暂停 '
+                + Math.round(BK_SLOW_MS / 1000) + ' 秒';
+            }
+            finish(false, code);
+          }
+        }, () => finish(false, 0));
+      }
+      // 没走 send / 返回值看不出来时的兜底
+      setTimeout(() => finish(false, 0), BK_CLAIM_TIMEOUT_MS);
+    } catch (cause) {
+      state.bkRed.failReason = '领取调用失败：' + msgOf(cause);
+      finish(false, 0);
+    }
+  }
+
+  function bkScanCache() {
+    const ctx = state.ctx;
+    if (!ctx || !state.red.enabled || state.red.mode !== 'bk') return 0;
+    const key = state.bkRed.cacheKey;
+    if (!key) return 0;
+    let cache = null;
+    try { cache = ctx.redPacket[key]; } catch (_) { return 0; }
+    if (!cache || typeof cache !== 'object' || Array.isArray(cache)) return 0;
+    let claimed = 0;
+    let list = [];
+    try { list = Object.values(cache); } catch (_) { return 0; }
+    for (const notification of list) {
+      const packet = redPacketFromNotification(notification);
+      if (packet && bkRequestClaim(packet, false)) claimed += 1;
+    }
+    return claimed;
+  }
+
+  function tickBkRed(force) {
+    bkRollDay();
+    if (!state.red.enabled || state.red.mode !== 'bk' || !state.ready) return;
+    if (state.bkRed.slowUntil && now() < state.bkRed.slowUntil) return;
+    if (bkAtDailyLimit()) return;
+    if (force) {
+      try { bkScanCache(); } catch (_) { /* ignore */ }
+    }
+    let list = [];
+    try { list = packetSources(force); } catch (_) { return; }
+    if (!list.length) return;
+    bkPruneSeen(list);
+    const fields = (state.ctx.redCfg && state.ctx.redCfg.fields) || {};
+    const claimable = (state.ctx.map.statusCodes || {}).claimable;
+    const candidates = [];
+    for (const info of list) {
+      const id = packetId(info);
+      if (!id) continue;
+      if (state.bkRed.seen[id] !== undefined || state.bkRed.claims[id]) continue;
+      if (fields.type && info[fields.type] !== undefined
+        && Number(info[fields.type]) !== 1) continue;
+      let status = -1;
+      try {
+        status = Number(state.ctx.redPacket[state.ctx.redCfg.status](info));
+      } catch (_) { continue; }
+      if (status !== Number(claimable)) {
+        if (status === 2 || status === 3 || status === 4) state.bkRed.seen[id] = status;
+        continue;
+      }
+      candidates.push({ info, ts: redTime(info, fields), seq: candidates.length });
+    }
+    candidates.sort((a, b) => (b.ts - a.ts) || (a.seq - b.seq));
+    for (const item of candidates) bkRequestClaim(item.info, false);
+  }
+
+  function stopBkEvents() {
+    const ctx = state.ctx;
+    const api = state.bkRed.busApi;
+    if (ctx && ctx.hub && api && api.unsub
+      && typeof ctx.hub[api.unsub] === 'function' && state.bkRed.handlers) {
+      for (const item of state.bkRed.handlers) {
+        try { ctx.hub[api.unsub](item.event, item.handler, state.bkRed.owner); } catch (_) { /* ignore */ }
+      }
+    }
+    if (state.bkRed.receiveHooked && ctx && ctx.redCfg && ctx.redPacket) {
+      try {
+        const recv = ctx.redCfg.onReceive;
+        if (recv && ctx.redPacket.__zzOrigRecv) {
+          ctx.redPacket[recv] = ctx.redPacket.__zzOrigRecv;
+          ctx.redPacket.__zzOrigRecv = null;
+        }
+      } catch (_) { /* ignore */ }
+    }
+    state.bkRed.receiveHooked = false;
+    state.bkRed.handlers = null;
+    state.bkRed.event = false;
+    state.bkRed.subToken = '';
+    if (state.bkRed.pumpTimer) {
+      try { clearTimeout(state.bkRed.pumpTimer); } catch (_) { /* ignore */ }
+      state.bkRed.pumpTimer = 0;
+    }
+    if (state.bkRed.queue) state.bkRed.queue.length = 0;
+    state.bkRed.claims = Object.create(null);
+    state.bkRed.pending = 0;
+  }
+
+  /** 百氪风格事件钩子：只订阅新增/领取列表，失败时退回 onReceive 包装。 */
+  function installBkHooks() {
+    try {
+      const ctx = state.ctx;
+      if (!ctx || !ctx.redPacket || !ctx.redCfg) return;
+      ensureRedSendHook();
+      const svc = ctx.redPacket;
+      const bus = ctx.hub;
+      const api = redEventApi(svc, bus);
+      state.bkRed.busApi = api;
+      state.bkRed.cacheKey = api.cache || '';
+      state.bkRed.limitFields = api.limits && api.limits.length ? api.limits : null;
+      const token = [
+        (typeof STAMP === 'string' ? STAMP : String(VERSION)),
+        VERSION, state.build || '',
+        api.sub || '', api.unsub || '', api.add || 0, api.open || 0, api.cache || '',
+      ].join('|');
+      if (state.bkRed.subToken && state.bkRed.subToken !== token) {
+        try { stopBkEvents(); } catch (_) { /* ignore */ }
+      }
+      let subscribed = state.bkRed.event && state.bkRed.subToken === token;
+      if (!subscribed && bus && api.sub && typeof bus[api.sub] === 'function'
+        && (api.add || api.open)) {
+        state.bkRed.owner = state.bkRed.owner || {};
+        const handlers = [];
+        const onNew = function (notification) {
+          state.bkRed.eventCount += 1;
+          if (!state.red.enabled || state.red.mode !== 'bk') return;
+          try {
+            const packet = redPacketFromNotification(notification);
+            if (packet) {
+              state.bkRed.eventClaimed += 1;
+              // 百氪同款：事件里直接 claim；忙/暂停时才退回队列
+              if (bkClaimDirect(packet)) return;
+              bkRequestClaim(packet, true);
+              return;
+            }
+          } catch (_) { /* ignore */ }
+          setTimeout(() => { try { tickBkRed(true); } catch (_) { /* ignore */ } }, 30);
+        };
+        const onOpen = function () {
+          if (!state.red.enabled || state.red.mode !== 'bk') return;
+          if (now() < (state.bkRed.nextCacheAt || 0)) return;
+          state.bkRed.nextCacheAt = now() + 500;
+          setTimeout(() => { try { bkScanCache(); } catch (_) { /* ignore */ } }, 0);
+        };
+        if (api.add) {
+          try {
+            bus[api.sub](api.add, onNew, state.bkRed.owner);
+            handlers.push({ event: api.add, handler: onNew });
+            subscribed = true;
+          } catch (_) { /* 退回到 receive 包装 */ }
+        }
+        if (subscribed && api.open && api.open !== api.add) {
+          try {
+            bus[api.sub](api.open, onOpen, state.bkRed.owner);
+            handlers.push({ event: api.open, handler: onOpen });
+          } catch (_) { /* 只影响补扫 */ }
+        }
+        state.bkRed.handlers = handlers;
+        state.bkRed.subToken = subscribed ? token : '';
+        state.bkRed.event = subscribed;
+      }
+      if (!subscribed) {
+        const recv = ctx.redCfg.onReceive;
+        if (recv && typeof svc[recv] === 'function' && !svc.__zzOrigRecv) {
+          const orig = svc[recv];
+          svc.__zzOrigRecv = orig;
+          svc[recv] = function () {
+            const args = Array.prototype.slice.call(arguments);
+            const result = orig.apply(this, arguments);
+            try {
+              const direct = redExtractFromEvent(args);
+              if (direct && bkRequestClaim(direct, true)) return result;
+              setTimeout(() => { try { tickBkRed(true); } catch (_) { /* ignore */ } }, 0);
+            } catch (_) { /* ignore */ }
+            return result;
+          };
+          state.bkRed.receiveHooked = true;
+        }
+        // 事件总线可能保存了旧的函数引用，重跑一次服务自己的注册方法
+        try {
+          const register = ctx.redCfg.register;
+          const onDetail = ctx.redCfg.onDetail;
+          if (register && typeof svc[register] === 'function') {
+            const origDetail = onDetail ? svc[onDetail] : null;
+            if (onDetail) svc[onDetail] = function () {};
+            try { svc[register](svc); } finally {
+              if (onDetail && origDetail) svc[onDetail] = origDetail;
+            }
+          }
+        } catch (_) { /* 注册失败仍然有轮询兜底 */ }
+      }
+      state.bkRed.hookId = token;
       try { resetRedTimer(); } catch (_) { /* ignore */ }
     } catch (_) { /* 钩子失败不影响轮询兜底 */ }
   }
@@ -2441,6 +3126,22 @@ RUNTIME_JS = r"""
     else if (unit === '亿') scale = 1e8;
     else if (unit === 'm') scale = 1e6;
     return Math.round(base * scale);
+  }
+
+  /** 读当前 HUD 金币（不依赖 mob/boss 开关，极速快乐统计用）。 */
+  function goldNow() {
+    try {
+      const cfg = mapConfig();
+      if (!state.map.goldLabel || !state.map.goldLabel.node || !state.map.goldLabel.node.isValid) {
+        state.map.goldLabel = findGoldLabel(cfg);
+      }
+      if (!state.map.goldLabel) return null;
+      const value = parseAmount(state.map.goldLabel.string);
+      if (value !== null) state.map.goldLast = value;
+      return value;
+    } catch (_) {
+      return null;
+    }
   }
 
   /** 只在 BOSS 结算窗口内累加金币增量。 */
@@ -3925,42 +4626,57 @@ RUNTIME_JS = r"""
 
   /**
    * 重进地图（主世界）：XIPH(当前地图) 是空操作，改用 LUSS(当前地图, 传送点)，
-   * 这个会真正触发场景重载。回调 6 秒左右返回；拿不到传送点就退回 XIPH。
+   * 这个会真正触发场景重载。回调 6 秒左右返回；拿不到传送点就返回 null 交给调用方兜底。
+   *
+   * restore=false 时重载完直接结束（刷怪脚本下一步会自己瞬移过去，不用先飞回原位）。
    */
-  function reloadByTeleport(holder, cfg, mapId) {
+  function reloadByTeleport(holder, cfg, mapId, restore, timeoutMs) {
     const rl = (mapping().map && mapping().map.reload) || {};
     const api = holder[rl.api || 'LUSS'];
     const pointId = pickTeleportPoint(mapId);
-    if (typeof api !== 'function' || !pointId) {
-      return Promise.resolve(fastEnterMap(holder, cfg, mapId));
-    }
+    if (typeof api !== 'function' || !pointId) return Promise.resolve(null);
     let saved = null;
-    try { saved = teamLeaderSpot(); } catch (_) { saved = null; }
+    if (restore) {
+      try { saved = teamLeaderSpot(); } catch (_) { saved = null; }
+    }
+    const limit = Math.max(2000, Number(timeoutMs) || 12000);
+    const loadingKey = cfg.loading || 'MAOP';
     return new Promise(resolve => {
       let finished = false;
-      const finish = value => { if (!finished) { finished = true; resolve(value); } };
+      let restoreFx = null;
+      const finish = value => {
+        if (finished) return;
+        finished = true;
+        if (restoreFx) { try { restoreFx(); } catch (_) { /* ignore */ } restoreFx = null; }
+        resolve(value);
+      };
+      // 加载页压透明 + 过场 4 倍速：重载本身快不了，但看起来是「瞬间」回来的
+      try { restoreFx = fastTransitionWhile(null); } catch (_) { restoreFx = null; }
       try {
         api.call(holder, mapId, pointId, () => finish(true));
       } catch (_) {
-        finish(false);
+        finish('noload');
         return;
       }
       const t0 = now();
       let sawLoading = false;
       const check = () => {
         if (finished) return;
+        let loading = false;
         try {
           const st = holder[cfg.state];
-          if (st && st.MAOP === true) sawLoading = true;
-        } catch (_) { /* ignore */ }
-        if (sawLoading && now() - t0 > 1200 && !(holder[cfg.state] || {}).MAOP) finish(true);
-        if (now() - t0 > 20000) finish(sawLoading);
-        setTimeout(check, 150);
+          loading = !!(st && st[loadingKey]);
+        } catch (_) { loading = false; }
+        if (loading) sawLoading = true;
+        // 加载标记起来又落下 = 场景已经重载完，不用等那个 6 秒回调
+        if (sawLoading && !loading && now() - t0 > 800) { finish(true); return; }
+        if (now() - t0 > limit) { finish(sawLoading === true); return; }
+        setTimeout(check, 60);
       };
-      setTimeout(check, 200);
+      setTimeout(check, 60);
     }).then(ok => {
       // 重载后落在传送点，把队伍分段瞬移回原来刷怪的位置
-      if (!ok || !saved) return ok;
+      if (ok !== true || !restore || !saved) return ok;
       return new Promise(resolve => {
         const t0 = now();
         const hop = () => {
@@ -3986,13 +4702,14 @@ RUNTIME_JS = r"""
     });
   }
 
-  function fastEnterMap(holder, cfg, mapId) {
+  function fastEnterMap(holder, cfg, mapId, timeoutMs) {
     const name = (cfg && cfg.enter) || 'XIPH';
     if (!holder || typeof holder[name] !== 'function') {
       throw Error('游戏里没有地图重进接口，需要更新映射');
     }
     const mapCfg = mapConfig();
     const before = holder[mapCfg.core];
+    const loadingKey = (cfg && cfg.loading) || 'MAOP';
     let raw = null;
     try { raw = holder[name](mapId); } catch (cause) { throw cause; }
     // 重进期间把加载页压透明（黑屏）+ 过场动画 4 倍速，玩家看不到加载页。
@@ -4009,9 +4726,11 @@ RUNTIME_JS = r"""
                  () => { promiseResult = false; settled = true; });
       }
     } catch (_) { /* ignore */ }
+    const limit = Math.max(3000, Number(timeoutMs) || 12000);
     return new Promise(resolve => {
       const t0 = now();
       let done = false;
+      let sawLoading = false;
       const finish = value => {
         if (done) return;
         done = true;
@@ -4020,22 +4739,30 @@ RUNTIME_JS = r"""
       const check = () => {
         if (done) return;
         let world = null;
+        let loading = false;
         try { world = holder[mapCfg.core]; } catch (_) { world = null; }
+        try {
+          const st = holder[cfg.state];
+          loading = !!(st && st[loadingKey]);
+        } catch (_) { loading = false; }
+        if (loading) sawLoading = true;
         if (world && world !== before) { finish(true); return; }
+        // 加载标记起来又落下：场景已经重载完，不用再等世界对象（个别地图 ZRRU 不换）
+        if (sawLoading && !loading && now() - t0 > 800) { finish(true); return; }
         if (settled) {
           if (promiseResult === true) {
-            // 游戏说成功但世界对象还没换：再等 2 秒看 ZRRU
-            if (now() - t0 > 12000) finish(true);
-            else setTimeout(check, 100);
+            // 游戏说成功但世界对象还没换：再等到超时上限看 ZRRU
+            if (now() - t0 > limit) finish(true);
+            else setTimeout(check, 80);
             return;
           }
           finish(false);
           return;
         }
-        if (now() - t0 > 12000) { finish(false); return; }
-        setTimeout(check, 100);
+        if (now() - t0 > limit) { finish(false); return; }
+        setTimeout(check, 80);
       };
-      setTimeout(check, 100);
+      setTimeout(check, 80);
     });
   }
 
@@ -4283,6 +5010,82 @@ RUNTIME_JS = r"""
     }
   }
 
+  /**
+   * 刷怪探测：只找指定名字的怪，返回最小字段（不排序、不算属性）。
+   * 给「清怪」这种每 80ms 轮询一次的指令用，比 monsters() 轻很多。
+   */
+  function monsterProbe(name) {
+    const empty = { found: false, error: false, name: '', x: 0, y: 0, hp: null, px: null, py: null };
+    try {
+      const mapCfg = mapConfig();
+      const ctx = mapContext();
+      const u = ctx.cfg.unit;
+      const want = String(name || '');
+      if (!want) return empty;
+      let exact = null, partial = null;
+      ctx.units[ctx.cfg.each](function (_index, unit) {
+        if (!unit) return false;
+        if (typeof unit[u.monster] === 'function' && unit[u.monster]() !== true) return false;
+        const point = unit[u.point] || {};
+        const label = String(point.name || '');
+        if (!label) return false;
+        const hit = label === want;
+        if (!hit && label.indexOf(want) < 0) return false;
+        let hp = null;
+        try { if (typeof unit.VTGJ === 'function') hp = unit.VTGJ(); } catch (_) { hp = null; }
+        const row = {
+          name: label,
+          x: Math.round(Number(unit[u.x]) || 0),
+          y: Math.round(Number(unit[u.y]) || 0),
+          hp: Number.isFinite(hp) ? Math.round(hp) : null,
+        };
+        if (hit) { exact = row; return true; }
+        if (!partial) partial = row;
+        return false;
+      });
+      const row = exact || partial;
+      let p = null;
+      try { p = teamLeaderSpot(); } catch (_) { p = null; }
+      return {
+        found: !!row,
+        error: false,
+        name: row ? row.name : '',
+        x: row ? row.x : 0,
+        y: row ? row.y : 0,
+        hp: row ? row.hp : null,
+        px: p ? Math.round(p.x) : null,
+        py: p ? Math.round(p.y) : null,
+      };
+    } catch (_) {
+      return {
+        found: false, error: true, name: '', x: 0, y: 0,
+        hp: null, px: null, py: null,
+      };
+    }
+  }
+
+  /**
+   * 数一下当前地图活着的怪（不算属性、不排序），重进地图后等怪用。
+   */
+  function monsterCount() {
+    try {
+      const mapCfg = mapConfig();
+      const ctx = mapContext();
+      const u = ctx.cfg.unit;
+      let n = 0;
+      ctx.units[ctx.cfg.each](function (_index, unit) {
+        if (!unit) return false;
+        if (typeof unit[u.monster] === 'function' && unit[u.monster]() !== true) return false;
+        if (typeof unit[u.dead] === 'function' && unit[u.dead]()) return false;
+        n += 1;
+        return false;
+      });
+      return n;
+    } catch (_) {
+      return -1;
+    }
+  }
+
   /* ---- 日常任务（任务面板 UI） ---- */
 
   /** 在场景里按名字找节点（浅层守卫，够用）。 */
@@ -4478,14 +5281,17 @@ RUNTIME_JS = r"""
 
 
   /** 立刻重进当前地图（刷怪用），成功返回 true。 */
-  function reloadMapNow() {
+  function reloadMapNow(opts) {
     try {
       const mapCfg = mapConfig();
       const holder = window[mapCfg.holder];
       const st = holder && mapCfg.state ? holder[mapCfg.state] : null;
       const mapId = st && mapCfg.mapId ? st[mapCfg.mapId] : null;
       if (!mapId) return Promise.resolve(false);
-      return fastEnterMap(holder, mapCfg, mapId);
+      // XIPH 重建当前地图实例（ZRRU 换新对象即成功）。
+      // 注意：LUSS 只是「传送到已解锁传送点」，不会重刷怪，别拿它当刷新用。
+      try { window.__zzReloadPath = 'xiph'; } catch (_) { /* ignore */ }
+      return fastEnterMap(holder, mapCfg, mapId, opts && opts.timeoutMs);
     } catch (_) {
       return Promise.resolve(false);
     }
@@ -5292,6 +6098,8 @@ RUNTIME_JS = r"""
         if (state.boss.enabled) state.boss.reason = text;
       }
     }
+    // 不依赖 mob/boss 开关，始终把 HUD 金币读出来；极速快乐用它算本轮收益
+    try { trackGold(); } catch (_) { /* 不在地图/没映射时忽略 */ }
     // 战斗参数：只做「会话是否还有效」的守护，不改数值
     try { tickCombat(); } catch (_) { /* 守护失败不影响其它功能 */ }
     // 快速复活：独立跑，不依赖红包/地图刷新
@@ -5395,6 +6203,8 @@ RUNTIME_JS = r"""
   function snapshot() {
     try { rollRedDay(); } catch (_) { /* ignore */ }
     const red = state.red;
+    const bk = state.bkRed;
+    const isBk = red.mode === 'bk';
     return {
       ok: true,
       ready: state.ready,
@@ -5423,34 +6233,38 @@ RUNTIME_JS = r"""
         saved: state.longRange.saved ? state.longRange.saved.length : 0,
       },
       redPacket: {
+        // zz = 本家（精确统计）/ bk = 百氪风格（claimCount + diamonds）
+        mode: red.mode,
         enabled: red.enabled,
-        available: red.available,
-        reason: red.reason,
-        today: red.today,
-        date: red.date,
-        claimed: red.claimed,
-        failed: red.failed,
-        pending: red.pending,
-        green: redGreenValue(),
-        greenBalance: red.green || 0,
-        greenExact: red.exactGreen || 0,
-        greenExactCount: red.exactCount || 0,
-        lastAmount: red.lastAmount || 0,
-        amountError: red.amountError || '',
-        hooked: !!red.hookId,
-        event: !!red.event,
-        eventCount: red.eventCount || 0,
-        newCount: red.newCount || 0,
-        openCount: red.openCount || 0,
-        eventPackets: red.eventPackets || 0,
-        eventClaimable: red.eventClaimable || 0,
-        eventQueued: red.eventQueued || 0,
-        eventClaimed: red.eventClaimed || 0,
-        queue: red.queue ? red.queue.length : 0,
-        slow: !!(red.slowUntil && now() < red.slowUntil),
-        retry: red.retry ? Object.keys(red.retry).length : 0,
-        lastCode: red.lastCode || 0,
-        failReason: red.failReason || '',
+        available: isBk ? (bk.queue.length > 0 || bk.pending > 0) : red.available,
+        reason: isBk ? bk.reason : red.reason,
+        today: isBk ? bk.claimCount : red.today,
+        date: isBk ? bk.date : red.date,
+        claimed: isBk ? bk.claimCount : red.claimed,
+        failed: isBk ? bk.failed : red.failed,
+        pending: isBk ? bk.pending : red.pending,
+        green: isBk ? bkDisplayGreen() : redGreenValue(),
+        greenBalance: isBk ? bk.diamonds : (red.green || 0),
+        greenExact: isBk ? bk.exact : (red.exactGreen || 0),
+        greenExactCount: isBk ? bk.exactCount : (red.exactCount || 0),
+        lastAmount: isBk ? (bk.lastAmount || 0) : (red.lastAmount || 0),
+        amountError: isBk ? (bk.amountError || '') : (red.amountError || ''),
+        hooked: isBk ? !!bk.hookId : !!red.hookId,
+        event: isBk ? !!bk.event : !!red.event,
+        eventCount: isBk ? (bk.eventCount || 0) : (red.eventCount || 0),
+        newCount: isBk ? (bk.eventCount || 0) : (red.newCount || 0),
+        openCount: isBk ? 0 : (red.openCount || 0),
+        eventPackets: isBk ? 0 : (red.eventPackets || 0),
+        eventClaimable: isBk ? (bk.eventClaimed || 0) : (red.eventClaimable || 0),
+        eventQueued: isBk ? (bk.queue.length || 0) : (red.eventQueued || 0),
+        eventClaimed: isBk ? (bk.eventClaimed || 0) : (red.eventClaimed || 0),
+        queue: isBk ? (bk.queue ? bk.queue.length : 0) : (red.queue ? red.queue.length : 0),
+        slow: isBk
+          ? !!(bk.slowUntil && now() < bk.slowUntil)
+          : !!(red.slowUntil && now() < red.slowUntil),
+        retry: isBk ? 0 : (red.retry ? Object.keys(red.retry).length : 0),
+        lastCode: isBk ? (bk.lastCode || 0) : (red.lastCode || 0),
+        failReason: isBk ? (bk.failReason || '') : (red.failReason || ''),
       },
       gold: { today: state.gold.today, date: state.gold.date },
       revive: {
@@ -5498,6 +6312,7 @@ RUNTIME_JS = r"""
         units: Object.keys(state.map.seen).length,
         kills: { mob: state.map.kills.mob, boss: state.map.kills.boss },
         bossGold: state.map.bossGold,
+        gold: Number.isFinite(state.map.goldLast) ? state.map.goldLast : null,
         entering: state.map.entering,
         blocked: state.map.enterBlocked,
         lastAction: state.map.lastAction,
@@ -5520,8 +6335,10 @@ RUNTIME_JS = r"""
     probe();
     if (feature === 'stopAll') {
       state.red.enabled = false;
+      state.bkRed.enabled = false;
       try { stopRedEvents(); } catch (_) { /* ignore */ }
       state.red.reason = '已关闭';
+      state.bkRed.reason = '已关闭';
       mapStop('已关闭');
       for (const name of ['damage', 'shield', 'vision', 'cooldown']) {
         try { stopCombat(name); } catch (_) { /* 单项失败不影响其它 */ }
@@ -5579,10 +6396,51 @@ RUNTIME_JS = r"""
 
     if (feature === 'redConfig') {
       const cfg = value || {};
-      state.red.tickMs = Math.max(10, Math.min(1000, Number(cfg.tickMs) || 20));
+      const mode = cfg.mode === 'bk' ? 'bk' : 'zz';
+      const changed = mode !== state.red.mode;
+      const wasEnabled = state.red.enabled;
+      state.red.mode = mode;
+      state.red.tickMs = Math.max(5, Math.min(50, Number(cfg.tickMs) || 20));
       state.red.gapMs = Math.max(0, Math.min(500, Number(cfg.gapMs) || 0));
-      resetRedTimer();
-      return { ok: true, message: '红包间隔已设为 ' + state.red.tickMs + 'ms' };
+      state.bkRed.enabled = wasEnabled && mode === 'bk';
+      if (mode === 'bk') {
+        // 切到百氪风格时先读一次当天缓存（跨天/页面刷新后不会显示昨天的数）
+        try { bkLoadDay(); } catch (_) { /* ignore */ }
+      }
+      if (changed) {
+        // 切换实现：先拆掉旧的事件/队列，再按新模式重新挂
+        try { stopRedEvents(); } catch (_) { /* ignore */ }
+        try { resetRedTimer(); } catch (_) { /* ignore */ }
+        if (wasEnabled) {
+          if (mode === 'bk') {
+            state.bkRed.reason = '百氪风格监控中（50ms 轮询）';
+            try { bkLoadDay(); } catch (_) { /* ignore */ }
+            try { installBkHooks(); } catch (_) { /* ignore */ }
+            setTimeout(() => {
+              if (!state.red.enabled || state.red.mode !== 'bk') return;
+              try { bkScanCache(); } catch (_) { /* ignore */ }
+              try { tickBkRed(true); } catch (_) { /* ignore */ }
+            }, 0);
+          } else {
+            state.red.reason = '监控中';
+            try { installRedHooks(); } catch (_) { /* ignore */ }
+            setTimeout(() => {
+              if (!state.red.enabled || state.red.mode !== 'zz') return;
+              try { scanRedCache(); } catch (_) { /* ignore */ }
+              try { tickRed(true); } catch (_) { /* ignore */ }
+            }, 0);
+          }
+        }
+      } else {
+        resetRedTimer();
+      }
+      const label = mode === 'bk' ? '百氪风格' : '本家';
+      return {
+        ok: true,
+        message: '红包实现：' + label
+          + (mode === 'bk' ? '（50ms 轮询）' : '（' + state.red.tickMs + 'ms 轮询）')
+          + (wasEnabled && changed ? '，已重新挂载' : ''),
+      };
     }
 
     if (feature === 'clearStuck') {
@@ -5820,30 +6678,46 @@ RUNTIME_JS = r"""
       }
       const enabled = !!value;
       state.red.enabled = enabled;
+      state.bkRed.enabled = enabled && state.red.mode === 'bk';
       if (enabled) {
-        try { installRedHooks(); } catch (_) { /* ignore */ }
-        rollRedDay();
-        state.red.greenSeen = greenBalance();
-        // 老版本按余额增量算出来的数可能虚高，开启时用领取记录重算一次今天
-        try { reconcileRedDay(); } catch (_) { /* ignore */ }
-        // 参考工具开启时会补领缓存里的红包；这里异步做，避免卡住开关。
-        setTimeout(() => {
-          if (!state.red.enabled) return;
-          try { scanRedCache(); } catch (_) { /* ignore */ }
+        if (state.red.mode === 'bk') {
+          try { bkLoadDay(); } catch (_) { /* ignore */ }
+          try { installBkHooks(); } catch (_) { /* ignore */ }
+          // 百氪风格：开启时补扫缓存 + 立即扫一轮
+          setTimeout(() => {
+            if (!state.red.enabled || state.red.mode !== 'bk') return;
+            try { bkScanCache(); } catch (_) { /* ignore */ }
+            try { tickBkRed(true); } catch (_) { /* ignore */ }
+          }, 0);
+        } else {
+          try { installRedHooks(); } catch (_) { /* ignore */ }
+          rollRedDay();
+          state.red.greenSeen = greenBalance();
+          // 老版本按余额增量算出来的数可能虚高，开启时用领取记录重算一次今天
           try { reconcileRedDay(); } catch (_) { /* ignore */ }
-          try { tickRed(true); } catch (_) { /* ignore */ }
-        }, 0);
+          // 参考工具开启时会补领缓存里的红包；这里异步做，避免卡住开关。
+          setTimeout(() => {
+            if (!state.red.enabled || state.red.mode !== 'zz') return;
+            try { scanRedCache(); } catch (_) { /* ignore */ }
+            try { reconcileRedDay(); } catch (_) { /* ignore */ }
+            try { tickRed(true); } catch (_) { /* ignore */ }
+          }, 0);
+        }
       } else {
         try { stopRedEvents(); } catch (_) { /* ignore */ }
         state.red.greenUntil = 0;
       }
       state.red.reason = enabled
-        ? '监控中'
+        ? (state.red.mode === 'bk' ? '百氪风格监控中（50ms 轮询）' : '监控中')
         : '已关闭';
       return {
         ok: true,
         message: enabled
-          ? '快速抢红包已开启（今日 ' + state.red.today + ' 个 / ' + redGreenValue() + ' 绿钻）'
+          ? (state.red.mode === 'bk'
+            ? '快速抢红包已开启（百氪风格，今日 ' + state.bkRed.claimCount + ' 个 / '
+              + bkDisplayGreen() + ' 钻石）'
+            : '快速抢红包已开启（今日 ' + state.red.today + ' 个 / '
+              + redGreenValue() + ' 绿钻）')
           : '快速抢红包已关闭',
       };
     }
@@ -6620,6 +7494,8 @@ RUNTIME_JS = r"""
     snapshot,
     heroes: heroList,
     monsters: monsterList,
+    monsterProbe,
+    monsterCount,
     muteAllMonsters,
     restoreAllMonsters,
     muteState,
@@ -6630,6 +7506,7 @@ RUNTIME_JS = r"""
     guildTeamsState,
     stopAll: stopAllFeatures,
     reloadMapNow,
+    goldNow,
     pickCoord,
     clickTeleport,
     clickTeleportTrack,
@@ -6658,6 +7535,7 @@ RUNTIME_JS = r"""
   };
 
   try { loadRedDay(); } catch (_) { /* ignore */ }
+  try { bkLoadDay(); } catch (_) { /* ignore */ }
   state.timer = setInterval(() => {
     try { tick(); } catch (_) { /* 定时器里绝不抛出 */ }
   }, TICK_MS);

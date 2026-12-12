@@ -33,6 +33,7 @@ _FEATURE_LABEL = {
     "fog": "解锁迷雾",
     "longRange": "实验远程攻击",
     "redPacket": "快速抢红包",
+    "redConfig": "红包实现",
     "damage": "英雄倍伤",
     "vision": "视野修改",
     "cooldown": "技能冷却",
@@ -48,7 +49,7 @@ _COMBAT_KEYS = ("damage", "vision", "cooldown")
 # 以前把 _desired 全量重放，页面每次重载都会再闪一次/再飞一次，
 # 表现就是「人在走，但一直被拽回上一个闪现点」。
 _PERSISTENT_FEATURES = {
-    "mob", "boss", "chest", "fog", "redPacket",
+    "mob", "boss", "chest", "fog", "redPacket", "redConfig",
     "revive",
     "damage", "shield", "vision", "cooldown",
 }
@@ -423,6 +424,8 @@ class GameAssist:
         self._red_thread: Optional[threading.Thread] = None
         self._red_fast = False
         self._red_fast_ms = 20
+        # 当前使用的红包实现：zz=本家 / bk=百氪风格。由界面通过 redConfig 下发。
+        self._red_mode = "zz"
         self._stop = threading.Event()
         self._queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self._desired: Dict[str, Any] = {}
@@ -514,9 +517,14 @@ class GameAssist:
         elif feature == "redConfig":
             if isinstance(value, dict):
                 try:
-                    self._red_fast_ms = max(10, min(1000, int(value.get("tickMs") or 20)))
+                    self._red_fast_ms = max(5, min(50, int(value.get("tickMs") or 20)))
                 except (TypeError, ValueError):
                     pass
+                mode = str(value.get("mode") or "zz").strip().lower()
+                self._red_mode = "bk" if mode == "bk" else "zz"
+                # 百氪风格固定 50ms 轮询；本家才用界面上的兜底间隔
+                if self._red_mode == "bk":
+                    self._red_fast_ms = 50
         elif feature == "stopAll" and value:
             self._red_fast = False
         self._desired[feature] = value
@@ -646,6 +654,9 @@ class GameAssist:
                 except (TypeError, ValueError):
                     return 0
             return _num(red.get("today")), _num(red.get("green")), _num(gold_state.get("today"))
+        # 页面没连上时才用落盘值；两种实现的统计不能混在一起
+        if str(self._stats.get("redMode") or "zz") != self._red_mode:
+            return 0, 0, self._pick_daily("gold", "", 0)
         return (
             self._pick_daily("redCount", "", 0),
             self._pick_daily("redGreen", "", 0),
@@ -926,7 +937,12 @@ class GameAssist:
 
         只补「持续开关」；一次性动作（闪现、飞过去、立即复活等）绝不重放。
         """
-        for feature, value in list(self._desired.items()):
+        # redConfig 必须先下发：页面重载后先定好 zz/bk，再恢复红包开关
+        items = sorted(
+            list(self._desired.items()),
+            key=lambda kv: 0 if kv[0] == "redConfig" else 1,
+        )
+        for feature, value in items:
             if feature == "stopAll" or feature not in _PERSISTENT_FEATURES:
                 continue
             self._apply(feature, value)
@@ -964,10 +980,14 @@ class GameAssist:
         day = _today_text()
         count = self._stats.get("redCount") or {}
         green = self._stats.get("redGreen") or {}
+        # 落盘统计属于另一种实现时不灌，避免把两套数字混在一起
+        if str(self._stats.get("redMode") or "zz") != self._red_mode:
+            return
         if str(count.get("date") or "") != day and str(green.get("date") or "") != day:
             return
         payload = {
             "date": day,
+            "mode": self._red_mode,
             "count": int(count.get("value") or 0) if str(count.get("date") or "") == day else 0,
             "green": int(green.get("value") or 0) if str(green.get("date") or "") == day else 0,
         }
@@ -982,11 +1002,20 @@ class GameAssist:
     def _persist(self, snap: Dict[str, Any]) -> None:
         red = snap.get("redPacket") or {}
         gold = snap.get("gold") or {}
+        mode = str(red.get("mode") or "zz").strip().lower()
+        mode = "bk" if mode == "bk" else "zz"
         try:
             count = max(0, int(red.get("today") or 0))
             green = max(0, int(red.get("green") or 0))
         except (TypeError, ValueError):
             count, green = 0, 0
+        # 切换红包实现时，落盘的今日统计要跟着换一套，不能把两边的数字取最大值
+        if str(self._stats.get("redMode") or "zz") != mode:
+            self._stats["redMode"] = mode
+            self._stats["redCount"] = {"date": _today_text(), "value": 0}
+            self._stats["redGreen"] = {"date": _today_text(), "value": 0}
+        else:
+            self._stats["redMode"] = mode
         # 第一次拿到快照不记日志（避免把页面里已有的数当成本次抢到）；之后只要数变了就记一行
         if self._last_red_log is not None and (count, green) != self._last_red_log:
             if count > self._last_red_log[0] or green > self._last_red_log[1]:
@@ -1066,8 +1095,9 @@ class GameAssist:
             return
         if installed == "installed":
             self._status_log("辅助：已连上游戏页，运行时注入完成")
-            self._seed_daily()
+            # 先补发红包实现（zz/bk），再灌当日统计，避免统计灌到错误的模式里
             self._reapply()
+            self._seed_daily()
         try:
             snap = self.bridge.snapshot()
         except Exception as exc:  # noqa: BLE001

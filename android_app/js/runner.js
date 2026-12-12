@@ -125,12 +125,12 @@
 })();
 
 (function () {
-  if (window.__zzRun && window.__zzRun.v === 4) return;
+  if (window.__zzRun && window.__zzRun.v === 6) return;    
   var ANGLES = {
     "上": 0, "右上": 45, "右": 90, "右下": 135,
     "下": 180, "左下": 225, "左": 270, "左上": 315
   };
-  var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null, recordCoords: false, recordedCoords: [], result: "" };
+  var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null, recordCoords: false, recordedCoords: [], result: "", fastWood: 0 };
   var COLLECT_KEYWORDS = {
     "木材": ["木材", "木头", "木"],
     "矿石": ["蓝矿石", "红矿石", "矿石", "矿"],
@@ -675,6 +675,27 @@
     try { return JSON.parse(raw); } catch (e) { return null; }
   }
 
+  function assistMonsters() {
+    var raw = evalJs("(function(){try{var a=window.__zzAssist;return a&&a.monsters?JSON.stringify(a.monsters()):'[]'}catch(e){return '[]'}})()");
+    try {
+      var list = JSON.parse(raw);
+      return Array.isArray(list) ? list : [];
+    } catch (e) { return []; }
+  }
+
+  function findMonster(name) {
+    var list = assistMonsters();
+    var partial = null;
+    for (var i = 0; i < list.length; i += 1) {
+      var row = list[i];
+      if (!row || typeof row !== "object") continue;
+      var label = String(row.name || "");
+      if (label === name) return row;
+      if (!partial && name && label.indexOf(name) >= 0) partial = row;
+    }
+    return partial;
+  }
+
   function distTo(pos, x, y) {
     if (!pos) return Infinity;
     var dx = Number(pos.x) - Number(x);
@@ -685,9 +706,10 @@
   async function gotoCoord(x, y) {
     var deadline = Date.now() + 12000;
     var stalled = 0;
-    var last = null;
+    var last = playerPos();
     while (Date.now() < deadline) {
       if (state.stop) throw new Error("STOP");
+      if (last && distTo(last, x, y) <= 280) return true;
       var raw = evalJs(
         "(function(){try{var a=window.__zzAssist;if(a&&a.set&&typeof a.set==='function')" +
         "return JSON.stringify(a.set('teleportNow',{x:" + Number(x) + ",y:" + Number(y) + "}));" +
@@ -700,16 +722,22 @@
           "(function(){try{window.__zzAssist&&window.__zzAssist.set&&window.__zzAssist.set('blinkTo'," +
           "{x:" + Number(x) + ",y:" + Number(y) + ",mode:'instant'});}catch(e){}})()"
         );
-        await sleep(900);
+        await sleep(300);
         return distTo(playerPos(), x, y) <= 320;
       }
-      await sleep(220);
-      var pos = playerPos();
-      if (distTo(pos, x, y) <= 280) return true;
-      if (last && pos && distTo(pos, last.x, last.y) < 12) stalled += 1;
-      else stalled = 0;
-      last = pos;
+      // 游戏同步改位置：先立刻查，没变再 40ms 一次地等，别一上来就睡 220ms
+      var moved = false;
+      var pos = last;
+      for (var k = 0; k < 8; k += 1) {
+        pos = playerPos();
+        if (distTo(pos, x, y) <= 280) return true;
+        if (last && pos && distTo(pos, last.x, last.y) > 8) { moved = true; break; }
+        await sleep(40);
+      }
+      if (!pos) { stalled += 1; } else if (last && distTo(pos, last.x, last.y) < 12) { stalled += 1; } else { stalled = 0; }
+      last = pos || last;
       if (stalled >= 4) break;
+      if (!moved) break;
     }
     return false;
   }
@@ -749,6 +777,7 @@
     var since = Date.now();
     var result = await waitCollectDone(keyword, since);
     if (result.ok) {
+      if (keyword === "木材" || keyword === "木头" || keyword === "木") state.fastWood += 1;
       var names = [];
       (result.drops || []).slice(0, 4).forEach(function (drop) {
         if (!drop || !drop.name) return;
@@ -865,6 +894,7 @@
 
     try { window.__zzCollectConsumed = Date.now(); } catch (e) {}
     if (matched) {
+      if (keyword === "木材" || keyword === "木头" || keyword === "木") state.fastWood += 1;
       var names = [];
       (matched.drops || []).slice(0, 4).forEach(function (drop) {
         if (!drop || !drop.name) return;
@@ -874,6 +904,324 @@
       state.text = "采到了：" + (names.join("、") || keyword);
     } else {
       state.text = "没有等到「" + keyword + "」采集（附近没有就继续）";
+    }
+    state.result = state.text;
+  }
+
+  function collectTarget(words, skip) {
+    try {
+      var m = window.__zzRun.MAPPING || { builds: {} };
+      var b = (m.builds || {})[m.current] || {};
+      var mc = b.map || {};
+      var ct = b.collect || {};
+      var holder = window[mc.holder || "LNRV"];
+      var view = holder && holder[mc.scene || "WCPY"];
+      var player = view && view.ZSQK && typeof view.ZSQK.QFJJ === "function"
+        ? view.ZSQK.QFJJ() : null;
+      var core = holder && holder[mc.core || "CYBM"];
+      var mgr = core && typeof core[mc.manager || "IVCD"] === "function"
+        ? core[mc.manager || "IVCD"]() : null;
+      var units = mgr && typeof mgr[mc.container || "NNOO"] === "function"
+        ? mgr[mc.container || "NNOO"]() : null;
+      if (!player || !units) return null;
+      var bosses = [];
+      try {
+        var allMonsters = window.__zzAssist && window.__zzAssist.monsters
+          ? window.__zzAssist.monsters() : [];
+        (allMonsters || []).forEach(function (m) {
+          if (m && m.boss) bosses.push(m);
+        });
+      } catch (e) { bosses = []; }
+      var services = null;
+      try {
+        var pairs = Array.from(System.entries());
+        for (var i = 0; i < pairs.length; i += 1) {
+          var ex = pairs[i][1];
+          var bag = ex && ex[ct.serviceGen || "DYCU"];
+          if (bag && bag[mc.holder || "GCOA"] === holder) { services = bag; break; }
+        }
+      } catch (e) { services = null; }
+      var itemModule = services && services[ct.itemModule || "AHWN"];
+      var parse = itemModule && itemModule[ct.dropParse || "TEHJ"];
+      var attrKey = ct.attribute || "TKWM";
+      var dropKey = ct.drops || "SZSN";
+      var nameKey = ct.itemName || "FKAZ";
+      function dropNames(u) {
+        var out = [];
+        try {
+          var attr = u[attrKey];
+          var base = attr && attr[dropKey];
+          if (!base || typeof base.length !== "number") return out;
+          for (var j = 0; j < base.length; j += 1) {
+            var raw = base[j], item = raw;
+            try { if (parse) item = parse(raw); } catch (e) { item = raw; }
+            var nm = "";
+            try {
+              if (item && typeof item[nameKey] === "function") nm = String(item[nameKey]());
+            } catch (e) { nm = ""; }
+            if (nm) out.push(nm);
+          }
+        } catch (e) { /* ignore */ }
+        return out;
+      }
+      var skipped = function (x, y) {
+        for (var i = 0; i < (skip || []).length; i += 1) {
+          if (Math.abs(skip[i][0] - x) < 3 && Math.abs(skip[i][1] - y) < 3) return true;
+        }
+        return false;
+      };
+      var best = null;
+      units[mc.each || "FPHD"](function (_i, u) {
+        if (!u) return false;
+        var isC = false;
+        try {
+          isC = typeof u[ct.isCollect || "RSUX"] === "function" && !!u[ct.isCollect || "RSUX"]();
+        } catch (e) { isC = false; }
+        if (!isC) return false;
+        var isH = false;
+        try {
+          isH = typeof u[ct.isHero || "JOJN"] === "function" && !!u[ct.isHero || "JOJN"]();
+        } catch (e) { isH = false; }
+        if (isH) return false;
+        var q = null;
+        try { q = u.QFJJ ? u.QFJJ() : null; } catch (e) { q = null; }
+        if (!q || !isFinite(q.x) || !isFinite(q.y)) q = { x: Number(u.ADUX), y: Number(u.WUZI) };
+        if (!q || !isFinite(q.x) || !isFinite(q.y)) return false;
+        if (skipped(q.x, q.y)) return false;
+        for (var bi = 0; bi < bosses.length; bi += 1) {
+          var bm = bosses[bi];
+          if (Math.hypot(Number(bm.x) - q.x, Number(bm.y) - q.y) <= 500) return false;
+        }
+        var name = String((u.VIXF && u.VIXF.name) || "");
+        var names = [name].concat(dropNames(u));
+        var ok = false;
+        for (var w = 0; w < words.length; w += 1) {
+          for (var z = 0; z < names.length; z += 1) {
+            if (String(names[z]).indexOf(words[w]) >= 0) { ok = true; break; }
+          }
+          if (ok) break;
+        }
+        if (!ok) return false;
+        var d = Math.hypot(q.x - player.x, q.y - player.y);
+        if (!best || d < best.d) best = { x: q.x, y: q.y, d: d, name: name };
+        return false;
+      });
+      return best;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function cmdCollectTeleport(args) {
+    var keyword = args && String(args[0] || "").trim() ? String(args[0]).trim() : "木材";
+    var words = COLLECT_KEYWORDS[keyword] || [keyword];
+    var max = 20;
+    var count = 0;
+    var skip = [];
+    var deadline = Date.now() + 300000;
+    while (Date.now() < deadline && count < max) {
+      if (state.stop) throw new Error("STOP");
+      var target = collectTarget(words, skip);
+      if (!target) {
+        state.text = "附近没找到「" + keyword + "」采集物";
+        break;
+      }
+      state.text = "瞬移采集「" + keyword + "」：" + (target.name || "") + "…";
+      var ok = await gotoCoord(target.x, target.y);
+      if (!ok) {
+        skip.push([target.x, target.y]);
+        continue;
+      }
+      var since = Date.now();
+      var result = await waitCollectDone(keyword, since);
+      skip.push([target.x, target.y]);
+      if (result.ok) {
+        count += 1;
+        state.fastWood += 1;
+        state.text = "采到了：" + keyword + "（本轮 " + count + " 个）";
+      }
+    }
+    state.text = "刷木本轮完成：" + count + " 个";
+    state.result = state.text;
+  }
+
+  function assistProbe(name) {
+    var raw = evalJs(
+      "(function(){try{var a=window.__zzAssist;" +
+      "if(!a||typeof a.monsterProbe!=='function')return '';" +
+      "return JSON.stringify(a.monsterProbe(" + JSON.stringify(String(name)) + "));" +
+      "}catch(e){return ''}})()"
+    );
+    if (!raw || String(raw).charAt(0) !== "{") return null;
+    try {
+      var info = JSON.parse(raw);
+      return info && typeof info === "object" ? info : null;
+    } catch (e) { return null; }
+  }
+
+  function assistMonsterCount() {
+    var raw = evalJs(
+      "(function(){try{var a=window.__zzAssist;" +
+      "if(a&&typeof a.monsterCount==='function')return String(a.monsterCount());" +
+      "if(!a||typeof a.monsters!=='function')return '-1';" +
+      "return String((a.monsters()||[]).length);}catch(e){return '-1'}})()"
+    );
+    var n = parseInt(raw, 10);
+    return isFinite(n) ? n : -1;
+  }
+
+  async function cmdKill(args) {
+    var name = String((args && args[0]) || "").trim();
+    if (!name) throw new Error("清怪指令需要怪物名，例如「清怪(树精长老)」");
+    var timeout = args.length > 1 ? num(args, 1, "超时秒数") : 40;
+    timeout = Math.max(5, Math.min(600, timeout));
+    state.text = "闪现打「" + name + "」…";
+    var deadline = Date.now() + timeout * 1000;
+    var info = assistProbe(name);
+    var legacy = !info || !!info.error;
+    var target = null;
+    if (legacy) {
+      // 只等 0.6 秒：刷新地图后怪应该很快出现；已经死了的怪不要傻等
+      for (var i = 0; i < 3; i += 1) {
+        if (state.stop) throw new Error("STOP");
+        target = findMonster(name);
+        if (target) break;
+        await sleep(200);
+      }
+      if (!target) {
+        state.text = "没找到「" + name + "」（可能已经死了）";
+        state.result = state.text;
+        return;
+      }
+    } else {
+      var seen = false;
+      for (var j = 0; j < 4; j += 1) {
+        if (state.stop) throw new Error("STOP");
+        if (info && info.found) { seen = true; break; }
+        await sleep(150);
+        info = assistProbe(name);
+        if (!info || info.error) { legacy = true; break; }
+      }
+      if (!legacy && !seen) {
+        state.text = "没找到「" + name + "」（可能已经死了）";
+        state.result = state.text;
+        return;
+      }
+    }
+    var lastTp = 0;
+    while (Date.now() < deadline) {
+      if (state.stop) throw new Error("STOP");
+      if (legacy) {
+        var found = findMonster(name);
+        if (!found) {
+          state.text = "「" + name + "」已死亡，下一只";
+          state.result = state.text;
+          return;
+        }
+        info = { found: true, x: found.x, y: found.y, hp: found.hp, px: null, py: null };
+        var p = playerPos();
+        if (p) { info.px = p.x; info.py = p.y; }
+      } else {
+        info = assistProbe(name);
+        if (!info || info.error) { legacy = true; continue; }
+        if (!info.found) {
+          state.text = "「" + name + "」已死亡，下一只";
+          state.result = state.text;
+          return;
+        }
+      }
+      // 死亡动画期间 dead 标记可能还没翻转，但 HP 已经归零
+      if (info.hp !== null && info.hp !== undefined && Number(info.hp) <= 0) {
+        state.text = "「" + name + "」HP 归零，下一只";
+        state.result = state.text;
+        return;
+      }
+      var tx = Number(info.x) || 0;
+      var ty = Number(info.y) || 0;
+      var pos = null;
+      if (info.px !== null && info.px !== undefined
+          && info.py !== null && info.py !== undefined) {
+        pos = { x: Number(info.px), y: Number(info.py) };
+      } else {
+        pos = playerPos();
+      }
+      var dist = pos ? distTo(pos, tx, ty) : Infinity;
+      var firstTp = lastTp === 0;
+      var tooFar = dist > (firstTp ? 300 : 600);
+      if (tooFar && Date.now() - lastTp > 700 && (tx || ty)) {
+        await gotoCoord(tx, ty);
+        lastTp = Date.now();
+      }
+      await sleep(legacy ? 150 : 80);
+    }
+    state.text = "「" + name + "」超时未死，先打下一只";
+    state.result = state.text;
+  }
+
+  async function cmdReloadMap(args) {
+    if (args && args.length) throw new Error("刷新地图指令不接收参数，请使用「刷新地图()」");
+    state.text = "刷新地图（重进当前地图）…";
+    var startJs =
+      "window.__zzReloadPath='';window.__zzReloadResult=null;" +
+      "(function(){try{var a=window.__zzAssist;" +
+      "if(!a||typeof a.reloadMapNow!=='function'){window.__zzReloadResult='missing';return;}" +
+      "a.reloadMapNow({restore:false,timeoutMs:9000}).then(function(r){" +
+      "window.__zzReloadResult=(r?'ok':'fail')+'|'+(window.__zzReloadPath||'');}," +
+      "function(e){window.__zzReloadResult='err:'+((e&&e.message)||e)});" +
+      "}catch(e){window.__zzReloadResult='err:'+((e&&e.message)||e)}})();'started'";
+    var lastResult = "";
+    for (var attempt = 0; attempt < 3; attempt += 1) {
+      if (state.stop) throw new Error("STOP");
+      evalJs(startJs);
+      var deadline = Date.now() + 20000;
+      var result = "";
+      while (Date.now() < deadline) {
+        if (state.stop) throw new Error("STOP");
+        result = String(evalJs("window.__zzReloadResult||''") || "");
+        if (result) break;
+        await sleep(100);
+      }
+      lastResult = result;
+      var parts = String(result || "").split("|");
+      var stateWord = parts[0] || "";
+      var pathWord = parts[1] || "";
+      var pathText = pathWord === "luss" ? "（LUSS）" : pathWord === "xiph" ? "（XIPH）" : "";
+      if (stateWord === "ok") {
+        state.text = "地图已刷新" + pathText + "，等待怪物重新加载…";
+        for (var i = 0; i < 40; i += 1) {
+          if (state.stop) throw new Error("STOP");
+          if (assistMonsterCount() > 0) break;
+          await sleep(100);
+        }
+        state.text = "地图刷新完成" + pathText;
+        state.result = state.text;
+        return;
+      }
+      if (stateWord === "missing") {
+        state.text = "当前运行时没有刷新地图入口";
+        state.result = state.text;
+        return;
+      }
+      // 游戏有时回调失败但地图其实已经重载了：看到活怪就当成功
+      if (assistMonsterCount() > 0) {
+        state.text = "地图刷新完成";
+        state.result = state.text;
+        return;
+      }
+      if (attempt < 2 && (stateWord || attempt === 0)) {
+        // 游戏拒绝（回调 false）就立刻重试；超时只再试一次
+        state.text = "刷新地图未生效（" + (stateWord || "超时") + "），250ms 后重试…";
+        await sleep(250);
+        continue;
+      }
+      break;
+    }
+    if (lastResult && lastResult.indexOf("err") === 0) {
+      state.text = "刷新地图失败：" + lastResult.slice(4);
+    } else if (!lastResult) {
+      state.text = "刷新地图超时";
+    } else {
+      state.text = "刷新地图未生效（" + lastResult + "）";
     }
     state.result = state.text;
   }
@@ -889,11 +1237,21 @@
     if (n === "传送" || n === "teleport") return cmdTeleport(step.args);
     if (n === "跳一跳" || n === "自动跳" || n === "jumpjump") return cmdAutoJump(step.args);
     if (n === "采集" || n === "collect") return cmdCollect(step.args);
+    if (n === "刷木" || n === "采集瞬移" || n === "collecttp") return cmdCollectTeleport(step.args);
     if (n === "采集坐标" || n === "坐标采集" || n === "collecthere") return cmdCollectCoord(step.args);
     if (n === "取坐标" || n === "坐标" || n === "查坐标") return cmdGetCoord(step.args);
     if (n === "瞬移" || n === "闪现" || n === "tp") return cmdTeleport(step.args);
     if (n === "当前位置" || n === "我在哪" || n === "pos") return cmdPos(step.args);
     if (n === "开宝箱" || n === "开箱" || n === "chest") return cmdOpenChest(step.args);
+    if (n === "清怪" || n === "打怪" || n === "击杀" || n === "kill") return cmdKill(step.args);
+    if (n === "刷新地图" || n === "重进地图" || n === "换图" || n === "reload" || n === "refreshmap") {
+      return cmdReloadMap(step.args);
+    }
+    if (n === "循环" || n === "重跑" || n === "loop" || n === "restart") {
+      var loop = new Error("LOOP");
+      loop.__loop = true;
+      throw loop;
+    }
     if (n === "跳转" || n === "jump") {
       var no = Number(step.args && step.args[0]);
       if (!isFinite(no) || no < 1) throw new Error("跳转的槽位编号必须是数字");
@@ -908,7 +1266,8 @@
     return {
       running: state.running, step: state.step, total: state.total,
       text: state.text, error: state.error, name: state.name, slot: state.slot,
-      recordedCoords: state.recordedCoords || [], result: state.result || ""
+      recordedCoords: state.recordedCoords || [], result: state.result || "",
+      fastWood: state.fastWood || 0
     };
   }
 
@@ -939,6 +1298,7 @@
     state.collectWatchError = "";
     state.recordCoords = !!(payload && typeof payload === 'object' && payload.recordCoords);
     state.recordedCoords = [];
+    if (payload && typeof payload === "object" && payload.fast) state.fastWood = 0;
     try { installCollectWatch(); window.__zzCollectConsumed = Date.now(); } catch (e) {}
     state.done = (async function () {
       try {
@@ -955,9 +1315,18 @@
           try {
             await runOne(steps[k]);
           } catch (e) {
+            if (e && e.__loop) {
+              jumps += 1;
+              if (jumps > 100000) throw new Error("循环次数超过 100000 次，可能有死循环");
+              k = 0;
+              state.step = 0;
+              state.total = steps.length;
+              state.text = "循环 → 当前槽位";
+              continue;
+            }
             if (e && e.__jump) {
               jumps += 1;
-              if (jumps > 1000) throw new Error("跳转次数超过 1000 次，可能有死循环");
+              if (jumps > 100000) throw new Error("跳转次数超过 100000 次，可能有死循环");
               var target = Number(e.__jump);
               if (!slots[target]) throw new Error("槽位 " + target + " 是空的");
               slot = target;
@@ -1098,7 +1467,7 @@
   }
 
   window.__zzRun = {
-    v: 4, MAPPING: window.__zzRunMapping || { builds: {} },
+    v: 6, MAPPING: window.__zzRunMapping || { builds: {} },
     MOVE: window.__zzRunMove || {}, snapshot: snapshot,
     start: start, run: run, stop: stop,
     recordStart: recordStart, recordPoll: recordPoll, recordStop: recordStop

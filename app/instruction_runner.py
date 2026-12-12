@@ -899,6 +899,8 @@ class InstructionRunner:
         self.title = ""
         self.record_coords = False
         self.recorded_coords: List[Dict[str, Any]] = []
+        # 极速快乐统计：本轮成功采到的木材数量（UI 读取）
+        self.fast_wood = 0
         # 默认按“当前位置最近的活动物”采集；全地图静态点排查需显式开启
         self.full_map_collect = False
 
@@ -916,6 +918,7 @@ class InstructionRunner:
         build: Optional[str] = None,
         slots: Optional[Dict[int, str]] = None,
         start_slot: int = 1,
+        silent_slot: bool = False,
     ) -> None:
         if self.running:
             raise RuntimeError("上一条指令还在跑，先点「停止」")
@@ -951,7 +954,9 @@ class InstructionRunner:
         self.recorded_coords = []
         self.running = True
         self._thread = threading.Thread(
-            target=self._run, args=(title, parsed, resolved, int(start_slot)), daemon=True
+            target=self._run,
+            args=(title, parsed, resolved, int(start_slot), bool(silent_slot)),
+            daemon=True,
         )
         self._thread.start()
 
@@ -989,6 +994,7 @@ class InstructionRunner:
         slots_steps: Dict[int, List[Dict[str, Any]]],
         mapping: Dict[str, Any],
         start_slot: int,
+        silent_slot: bool = False,
     ) -> None:
         ok = False
         message = "已完成"
@@ -1005,15 +1011,17 @@ class InstructionRunner:
             self._activity_group = ""
             self._eval(JS_INSTALL)
             try:
-                self._eval(_js_collect_watch(mapping))
+                watch = str(self._eval(_js_collect_watch(mapping)) or "")
+                self._collect_watch_ok = watch == "ok"
                 # 本次脚本开始前的采集事件不算，移动途中新采的才算。
                 self._eval(
                     "window.__zzCollectConsumed=Date.now();window.__zzCollectDone=[];window.__zzCoordReported=[];'ok'"
                 )
             except Exception:  # noqa: BLE001
-                pass
+                self._collect_watch_ok = False
 
-            self._on_slot(slot)
+            if not silent_slot:
+                self._on_slot(slot)
             index = 0
             while True:
                 if self._stop.is_set():
@@ -1033,16 +1041,18 @@ class InstructionRunner:
                     self._exec(name, args, mapping)
                 except _JumpTo as jump:
                     jumps += 1
-                    if jumps > 1000:
-                        raise RuntimeError("跳转次数超过 1000 次，可能有死循环")
-                    target = int(jump.slot)
+                    if jumps > 100000:
+                        raise RuntimeError("跳转次数超过 100000 次，可能有死循环")
+                    # 0 = 循环/重跑当前槽位；否则跳到指定槽位
+                    target = int(jump.slot) or slot
                     target_steps = slots_steps.get(target) or []
                     if not target_steps:
                         raise RuntimeError("槽位 %d 是空的" % target)
                     slot = target
                     steps = target_steps
                     index = 0
-                    self._on_slot(slot)
+                    if not silent_slot:
+                        self._on_slot(slot)
                     self._log_line("    ↪ 跳转 → 槽位 %d（%d 步）" % (slot, len(steps)))
             ok = True
             message = "指令已跑完"
@@ -1113,6 +1123,10 @@ class InstructionRunner:
             if slot_no < 1 or slot_no > SLOT_COUNT:
                 raise RuntimeError("跳转的槽位编号必须是 1-%d" % SLOT_COUNT)
             raise _JumpTo(slot_no)
+        if name in ("循环", "重跑", "loop", "restart"):
+            if args:
+                raise RuntimeError("循环指令不接收参数，请使用「循环()」")
+            raise _JumpTo(0)
         if name in ("跳一跳", "自动跳", "jumpjump"):
             if args:
                 raise RuntimeError("跳一跳指令不接收参数，请使用「跳一跳()」")
@@ -1139,6 +1153,19 @@ class InstructionRunner:
                 self._log_line("    已到达 (%d,%d)" % (int(x), int(y)))
             else:
                 self._log_line("    瞬移没到位（目标可能不可达）")
+            return
+        if name in ("清怪", "打怪", "击杀", "kill"):
+            if len(args) not in (1, 2):
+                raise RuntimeError("清怪指令需要怪物名，可选超时秒数，例如「清怪(树精长老)」")
+            timeout = 40.0
+            if len(args) == 2:
+                timeout = self._number(args, 1, "超时秒数")
+            self._kill_monster(str(args[0]).strip(), timeout)
+            return
+        if name in ("刷新地图", "重进地图", "换图", "reload", "refreshmap"):
+            if args:
+                raise RuntimeError("刷新地图指令不接收参数，请使用「刷新地图()」")
+            self._reload_map()
             return
         if name in ("当前位置", "我在哪", "whereami", "pos"):
             pos = self._player_xy()
@@ -1563,10 +1590,18 @@ class InstructionRunner:
         raise RuntimeError("单脚本模式不支持「跳转」（需要多脚本槽位）")
 
     def _ensure_collect_watch(self) -> None:
-        """确保当前地图的采集事件监听已挂上（切图后自动重挂）。"""
+        """确保当前地图的采集事件监听已挂上（切图后自动重挂）。
+
+        每步都重发一遍太浪费（一步一次 eval，刷怪脚本一秒好几步），
+        挂上之后用 _collect_watch_ok 记着；重进地图时再清掉重挂。
+        """
+        if getattr(self, "_collect_watch_ok", False):
+            return
         try:
             result = str(self._eval(_js_collect_watch(self._mapping)) or "")
-            if result.startswith("ERR") and result != getattr(self, "_collect_watch_error", ""):
+            if result == "ok":
+                self._collect_watch_ok = True
+            elif result.startswith("ERR") and result != getattr(self, "_collect_watch_error", ""):
                 self._collect_watch_error = result
                 self._log_line("    采集监听未就绪：%s" % result[4:])
         except Exception as exc:  # noqa: BLE001
@@ -1912,6 +1947,8 @@ class InstructionRunner:
         except (TypeError, ValueError):
             px = float(x)
         if self._collect_one(keyword, bx, by, has_node, eid, px, 30.0):
+            if keyword in ("木材", "木头", "木"):
+                self.fast_wood += 1
             self._mark_collect_done(bx, by)
             self._log_line("      采到了：%s" % name)
             return True
@@ -2079,6 +2116,8 @@ class InstructionRunner:
             eid = int(best.get("eid") or 0)
             if self._collect_one(keyword, x, y, has_node, eid, px, stand):
                 collected += 1
+                if keyword in ("木材", "木头", "木"):
+                    self.fast_wood += 1
                 skip.append([x, y])
                 self._mark_collect_done(x, y)
                 self._log_line("      采到了：%s" % name)
@@ -2145,7 +2184,10 @@ class InstructionRunner:
         arrive = 280.0
         supported = True
         stalled = 0
-        last = None
+        last = self._player_xy()
+        if last is not None and math.hypot(last[0] - tx, last[1] - ty) <= arrive:
+            # 已经在目标附近就别再发传送请求：服务端会「夹点」，反而把位置推偏
+            return True
         hop_deadline = time.monotonic() + 12.0
         # 1) 原生瞬移 + 自己轮询位置：单次跳不到就继续跳同一目标，逐步靠近。
         for _hop in range(80):
@@ -2153,37 +2195,43 @@ class InstructionRunner:
                 raise _Stopped()
             if time.monotonic() >= hop_deadline:
                 break
-            before = self._player_xy()
             sent = self._teleport_now(tx, ty)
             if sent is None:
                 supported = False
                 break
             if not sent:
                 break
-            pos = None
-            for _ in range(20):  # 最多约 1.6 秒等位置变化
-                self._sleep(0.08)
+            pos = last
+            moved = False
+            # 游戏是同步改位置的：先立刻查一次，没变再 40ms 一次地等，别一上来就睡 80ms
+            for _ in range(16):
                 pos = self._player_xy()
                 if pos is not None:
-                    if before is None:
+                    if math.hypot(pos[0] - tx, pos[1] - ty) <= arrive:
+                        return True
+                    if last is not None and (
+                        abs(pos[0] - last[0]) > 8 or abs(pos[1] - last[1]) > 8
+                    ):
+                        moved = True
                         break
-                    if abs(pos[0] - before[0]) > 8 or abs(pos[1] - before[1]) > 8:
-                        break
+                self._sleep(0.04)
             if pos is None:
                 stalled += 1
                 if stalled >= 3:
                     break
                 continue
-            if math.hypot(pos[0] - tx, pos[1] - ty) <= arrive:
-                return True
             if last is not None:
-                moved = math.hypot(pos[0] - last[0], pos[1] - last[1])
-                stalled = stalled + 1 if moved < 12 else 0
+                step = math.hypot(pos[0] - last[0], pos[1] - last[1])
+                stalled = stalled + 1 if step < 12 else 0
             last = pos
             if stalled >= 4:
                 break
-        # 2) 兼容旧运行时/兜底：还是走 blinkTo，并检查最终位置。
-        if supported:
+            if not moved and math.hypot(pos[0] - tx, pos[1] - ty) > arrive:
+                # 跳了但位置没动：多半被服务端拒绝，交给调用方（清怪会自己再发起）
+                break
+        # 2) 兼容旧运行时：teleportNow 不认识时才用旧的 blinkTo。
+        #    新运行时上再走一遍 blinkTo 会白等好几秒（busy 一直不清），别要。
+        if not supported:
             try:
                 raw = str(
                     self._eval(
@@ -2198,7 +2246,7 @@ class InstructionRunner:
                 return False
             if not info.get("ok"):
                 return False
-            for _ in range(80):
+            for _ in range(15):
                 if self._stop.is_set():
                     raise _Stopped()
                 try:
@@ -2215,6 +2263,258 @@ class InstructionRunner:
         if pos is None:
             return supported
         return math.hypot(pos[0] - tx, pos[1] - ty) <= arrive + 120
+
+    def _find_monster(self, name: str) -> Optional[Dict[str, Any]]:
+        """从运行时怪物列表里按名字找一只活着的怪（先精确，再包含）。"""
+        try:
+            raw = str(
+                self._eval(
+                    "JSON.stringify(window.__zzAssist && window.__zzAssist.monsters"
+                    " ? window.__zzAssist.monsters() : [])"
+                )
+                or "[]"
+            )
+            rows = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(rows, list):
+            return None
+        partial = None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            label = str(row.get("name") or "")
+            if label == name:
+                return row
+            if partial is None and name and name in label:
+                partial = row
+        return partial
+
+    def _monster_probe(self, name: str) -> Optional[Dict[str, Any]]:
+        """一次 eval 同时拿到目标怪的血量/坐标和自己的坐标（运行时 233+）。
+
+        比 monsters() 轻很多：不排序、不算属性，正是「清怪」每 80ms 轮询要的东西。
+        运行时不支持时返回 None，调用方退回旧逻辑。
+        """
+        try:
+            raw = str(
+                self._eval(
+                    "(function(){try{var a=window.__zzAssist;"
+                    "if(!a||typeof a.monsterProbe!=='function')return '';"
+                    "return JSON.stringify(a.monsterProbe(%s));}catch(e){return ''}})()"
+                    % json.dumps(name)
+                )
+                or ""
+            )
+            if not raw.startswith("{"):
+                return None
+            info = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            return None
+        return info if isinstance(info, dict) else None
+
+    def _living_monster_count(self) -> int:
+        """当前地图活着的怪数量；运行时读不到时返回 -1。"""
+        try:
+            raw = str(
+                self._eval(
+                    "(function(){try{var a=window.__zzAssist;"
+                    "if(a&&typeof a.monsterCount==='function')"
+                    "return String(a.monsterCount());"
+                    "if(!a||typeof a.monsters!=='function')return '-1';"
+                    "return String((a.monsters()||[]).length);}catch(e){return '-1'}})()"
+                )
+                or "-1"
+            )
+            return int(float(raw))
+        except Exception:  # noqa: BLE001
+            return -1
+
+    def _kill_monster(self, name: str, timeout: float = 40.0) -> bool:
+        """闪现打一只怪：瞬移到它旁边，死（或 HP 归零）就立刻返回。"""
+        self._log_line("    闪现打「%s」…" % name)
+        deadline = time.monotonic() + max(5.0, float(timeout))
+        probe = self._monster_probe(name)
+        if probe is None or probe.get("error"):
+            return self._kill_monster_legacy(name, deadline)
+        # 0.45 秒内等它刷出来：刷新地图后怪通常瞬间出现，已经死了的不要傻等
+        seen = False
+        for _ in range(4):
+            if self._stop.is_set():
+                raise _Stopped()
+            if probe.get("found"):
+                seen = True
+                break
+            self._sleep(0.15)
+            probe = self._monster_probe(name)
+            if probe is None or probe.get("error"):
+                return self._kill_monster_legacy(name, deadline)
+        if not seen:
+            self._log_line("    没找到「%s」（可能已经死了）" % name)
+            return False
+        last_teleport = 0.0
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            if probe is None or probe.get("error"):
+                return self._kill_monster_legacy(name, deadline)
+            if not probe.get("found"):
+                self._log_line("    「%s」已死亡，下一只" % name)
+                return True
+            # 死亡动画期间 dead 标记可能还没翻转，但 HP 已经归零；
+            # 先按 HP 判断，别等动画播完才飞下一只。
+            hp = probe.get("hp")
+            try:
+                hp = None if hp is None else float(hp)
+            except (TypeError, ValueError):
+                hp = None
+            if hp is not None and hp <= 0:
+                self._log_line("    「%s」HP 归零，下一只" % name)
+                return True
+            try:
+                tx = float(probe.get("x") or 0)
+                ty = float(probe.get("y") or 0)
+            except (TypeError, ValueError):
+                tx = ty = 0.0
+            px, py = probe.get("px"), probe.get("py")
+            dist = None
+            if px is not None and py is not None and (tx or ty):
+                try:
+                    dist = math.hypot(float(px) - tx, float(py) - ty)
+                except (TypeError, ValueError):
+                    dist = None
+            # 第一次只在真的离得远时才跳；之后怪跑远了才补跳，别每轮都跳
+            first = last_teleport == 0.0
+            too_far = dist is None or dist > (300.0 if first else 600.0)
+            if (tx or ty) and too_far and time.monotonic() - last_teleport > 0.7:
+                self._teleport_to(tx, ty)
+                last_teleport = time.monotonic()
+            self._sleep(0.08)
+            probe = self._monster_probe(name)
+        self._log_line("    「%s」超时未死，先打下一只" % name)
+        return False
+
+    def _kill_monster_legacy(self, name: str, deadline: float) -> bool:
+        """旧运行时（没有 monsterProbe）的兜底：每轮取整份怪物列表 + 自己坐标。"""
+        target = None
+        # 只等 0.6 秒：刷新地图后怪应该很快出现；已经死了的怪不要傻等
+        for _ in range(3):
+            if self._stop.is_set():
+                raise _Stopped()
+            target = self._find_monster(name)
+            if target:
+                break
+            self._sleep(0.2)
+        if not target:
+            self._log_line("    没找到「%s」（可能已经死了）" % name)
+            return False
+        last_teleport = 0.0
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            found = self._find_monster(name)
+            if not found:
+                self._log_line("    「%s」已死亡，下一只" % name)
+                return True
+            # 死亡动画期间 unit[dead] 可能还没翻转，但 HP 已经归零；
+            # 先按 HP 判断，别等动画播完才飞下一只。
+            hp = found.get("hp")
+            try:
+                hp = None if hp is None else float(hp)
+            except (TypeError, ValueError):
+                hp = None
+            if hp is not None and hp <= 0:
+                self._log_line("    「%s」HP 归零，下一只" % name)
+                return True
+            try:
+                tx = float(found.get("x") or 0)
+                ty = float(found.get("y") or 0)
+            except (TypeError, ValueError):
+                tx = ty = 0.0
+            pos = self._player_xy()
+            dist = None
+            if pos is not None and (tx or ty):
+                dist = math.hypot(pos[0] - tx, pos[1] - ty)
+            # 第一次、或怪跑远了才重新瞬移；不要每 150ms 跳一次
+            if (last_teleport == 0.0 or (dist is not None and dist > 600)) \
+                    and time.monotonic() - last_teleport > 1.0 and (tx or ty):
+                self._teleport_to(tx, ty)
+                last_teleport = time.monotonic()
+            self._sleep(0.15)
+        self._log_line("    「%s」超时未死，先打下一只" % name)
+        return False
+
+    def _reload_map(self, timeout: float = 20.0) -> bool:
+        """重进当前地图（等同 BOSS 刷新那种地图刷新），让怪重新加载。"""
+        self._log_line("    刷新地图（重进当前地图）…")
+        began = time.monotonic()
+        start_js = (
+            "window.__zzReloadPath='';window.__zzReloadResult=null;"
+            "(function(){try{"
+            "var a=window.__zzAssist;"
+            "if(!a||typeof a.reloadMapNow!=='function'){"
+            "window.__zzReloadResult='missing';return;}"
+            "a.reloadMapNow({restore:false,timeoutMs:9000}).then(function(r){"
+            "window.__zzReloadResult=(r?'ok':'fail')+'|'+(window.__zzReloadPath||'');"
+            "},function(e){window.__zzReloadResult='err:'+((e&&e.message)||e)});"
+            "}catch(e){window.__zzReloadResult='err:'+((e&&e.message)||e)}})();"
+            "'started'"
+        )
+        last_result = ""
+        for attempt in range(3):
+            if self._stop.is_set():
+                raise _Stopped()
+            try:
+                self._eval(start_js)
+            except Exception as exc:  # noqa: BLE001
+                self._log_line("    刷新地图失败：%s" % exc)
+                return False
+            deadline = time.monotonic() + max(6.0, float(timeout))
+            result = ""
+            while not self._stop.is_set() and time.monotonic() < deadline:
+                try:
+                    result = str(self._eval("window.__zzReloadResult || ''") or "")
+                except Exception:  # noqa: BLE001
+                    result = ""
+                if result:
+                    break
+                self._sleep(0.08)
+            last_result = result
+            state, _, path = result.partition("|")
+            path_name = {"luss": "LUSS 重载", "xiph": "XIPH 重建"}.get(path, path or "重进地图")
+            if state == "ok":
+                # 新地图的采集总线换了，采集监听需要重挂
+                self._collect_watch_ok = False
+                self._log_line("    地图已刷新（%s，%.1f 秒），等待怪物重新加载…"
+                               % (path_name, time.monotonic() - began))
+                # 等到至少看见一只活怪再继续，避免刚重进图就空跑
+                for _ in range(40):
+                    if self._stop.is_set():
+                        raise _Stopped()
+                    if self._living_monster_count() > 0:
+                        break
+                    self._sleep(0.1)
+                self._log_line("    怪物已刷新（共 %.1f 秒）" % (time.monotonic() - began))
+                return True
+            if state == "missing":
+                self._log_line("    当前运行时没有刷新地图入口")
+                return False
+            # 游戏有时回调失败但地图其实已经重载了：看到活怪就当成功
+            if self._living_monster_count() > 0:
+                self._collect_watch_ok = False
+                self._log_line("    地图已刷新（%.1f 秒）" % (time.monotonic() - began))
+                return True
+            if attempt < 2 and (state or attempt == 0):
+                # 游戏拒绝（回调 false）就立刻重试；超时只再试一次，别死等
+                self._log_line(
+                    "    刷新地图未生效（%s），250ms 后重试…" % (state or "超时")
+                )
+                self._sleep(0.25)
+                continue
+            break
+        if last_result.startswith("err"):
+            self._log_line("    刷新地图失败：%s" % last_result[4:])
+        elif not last_result:
+            self._log_line("    刷新地图超时")
+        else:
+            self._log_line("    刷新地图未生效（%s）" % last_result.partition("|")[0])
+        return False
 
     def _walk_angle(self, degrees: float, seconds: float) -> None:
         mapping = self._mapping or {}
