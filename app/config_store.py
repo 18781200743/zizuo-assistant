@@ -31,6 +31,11 @@ DEFAULT_ASSIST: Dict[str, Any] = {
     "red_packet_mode": "zz",
     # 极速快乐·快乐刷金 勾选的怪物（默认全选）
     "fast_gold_monsters": FAST_GOLD_MONSTERS.copy(),
+    # 极速快乐·每小时金币上限：达到后休息到下一个整点自动继续（0 = 不限）
+    "fast_gold_cap_enabled": True,
+    "fast_gold_cap": 12000,
+    # 极速快乐·定时停止（分钟，0 = 不启用）
+    "fast_timer_minutes": 0,
     # 自动宝箱：每 8 秒检查当前地图的 BOSS 掉落宝箱并自动开箱
     "chest_enabled": False,
     # 解锁迷雾：隐藏当前地图的雾层（客户端显示，不改服务器数据）
@@ -99,7 +104,8 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
             if key not in value:
                 continue
             item = value[key]
-            if key in ("mob_enabled", "boss_enabled", "revive_enabled", "chest_enabled", "fog_enabled"):
+            if key in ("mob_enabled", "boss_enabled", "revive_enabled", "chest_enabled",
+                       "fog_enabled", "fast_gold_cap_enabled"):
                 data[key] = bool(item)
             elif key in ("mob_seconds", "boss_seconds"):
                 try:
@@ -181,6 +187,16 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
                         if text in FAST_GOLD_MONSTERS and text not in picked:
                             picked.append(text)
                     data[key] = picked
+            elif key == "fast_gold_cap":
+                try:
+                    data[key] = max(0, min(100000000, int(round(float(item)))))
+                except (TypeError, ValueError):
+                    continue
+            elif key == "fast_timer_minutes":
+                try:
+                    data[key] = max(0, min(72 * 60, int(round(float(item)))))
+                except (TypeError, ValueError):
+                    continue
             elif key == "auto_open_window":
                 data[key] = bool(item)
     return data

@@ -125,7 +125,7 @@
 })();
 
 (function () {
-  if (window.__zzRun && window.__zzRun.v === 5) return;
+  if (window.__zzRun && window.__zzRun.v === 6) return;    
   var ANGLES = {
     "上": 0, "右上": 45, "右": 90, "右下": 135,
     "下": 180, "左下": 225, "左": 270, "左上": 315
@@ -706,9 +706,10 @@
   async function gotoCoord(x, y) {
     var deadline = Date.now() + 12000;
     var stalled = 0;
-    var last = null;
+    var last = playerPos();
     while (Date.now() < deadline) {
       if (state.stop) throw new Error("STOP");
+      if (last && distTo(last, x, y) <= 280) return true;
       var raw = evalJs(
         "(function(){try{var a=window.__zzAssist;if(a&&a.set&&typeof a.set==='function')" +
         "return JSON.stringify(a.set('teleportNow',{x:" + Number(x) + ",y:" + Number(y) + "}));" +
@@ -721,16 +722,22 @@
           "(function(){try{window.__zzAssist&&window.__zzAssist.set&&window.__zzAssist.set('blinkTo'," +
           "{x:" + Number(x) + ",y:" + Number(y) + ",mode:'instant'});}catch(e){}})()"
         );
-        await sleep(900);
+        await sleep(300);
         return distTo(playerPos(), x, y) <= 320;
       }
-      await sleep(220);
-      var pos = playerPos();
-      if (distTo(pos, x, y) <= 280) return true;
-      if (last && pos && distTo(pos, last.x, last.y) < 12) stalled += 1;
-      else stalled = 0;
-      last = pos;
+      // 游戏同步改位置：先立刻查，没变再 40ms 一次地等，别一上来就睡 220ms
+      var moved = false;
+      var pos = last;
+      for (var k = 0; k < 8; k += 1) {
+        pos = playerPos();
+        if (distTo(pos, x, y) <= 280) return true;
+        if (last && pos && distTo(pos, last.x, last.y) > 8) { moved = true; break; }
+        await sleep(40);
+      }
+      if (!pos) { stalled += 1; } else if (last && distTo(pos, last.x, last.y) < 12) { stalled += 1; } else { stalled = 0; }
+      last = pos || last;
       if (stalled >= 4) break;
+      if (!moved) break;
     }
     return false;
   }
@@ -1038,6 +1045,31 @@
     state.result = state.text;
   }
 
+  function assistProbe(name) {
+    var raw = evalJs(
+      "(function(){try{var a=window.__zzAssist;" +
+      "if(!a||typeof a.monsterProbe!=='function')return '';" +
+      "return JSON.stringify(a.monsterProbe(" + JSON.stringify(String(name)) + "));" +
+      "}catch(e){return ''}})()"
+    );
+    if (!raw || String(raw).charAt(0) !== "{") return null;
+    try {
+      var info = JSON.parse(raw);
+      return info && typeof info === "object" ? info : null;
+    } catch (e) { return null; }
+  }
+
+  function assistMonsterCount() {
+    var raw = evalJs(
+      "(function(){try{var a=window.__zzAssist;" +
+      "if(a&&typeof a.monsterCount==='function')return String(a.monsterCount());" +
+      "if(!a||typeof a.monsters!=='function')return '-1';" +
+      "return String((a.monsters()||[]).length);}catch(e){return '-1'}})()"
+    );
+    var n = parseInt(raw, 10);
+    return isFinite(n) ? n : -1;
+  }
+
   async function cmdKill(args) {
     var name = String((args && args[0]) || "").trim();
     if (!name) throw new Error("清怪指令需要怪物名，例如「清怪(树精长老)」");
@@ -1045,43 +1077,82 @@
     timeout = Math.max(5, Math.min(600, timeout));
     state.text = "闪现打「" + name + "」…";
     var deadline = Date.now() + timeout * 1000;
+    var info = assistProbe(name);
+    var legacy = !info || !!info.error;
     var target = null;
-    // 只等 0.6 秒：刷新地图后怪应该很快出现；已经死了的怪不要傻等
-    for (var i = 0; i < 3; i += 1) {
-      if (state.stop) throw new Error("STOP");
-      target = findMonster(name);
-      if (target) break;
-      await sleep(200);
-    }
-    if (!target) {
-      state.text = "没找到「" + name + "」（可能已经死了）";
-      state.result = state.text;
-      return;
+    if (legacy) {
+      // 只等 0.6 秒：刷新地图后怪应该很快出现；已经死了的怪不要傻等
+      for (var i = 0; i < 3; i += 1) {
+        if (state.stop) throw new Error("STOP");
+        target = findMonster(name);
+        if (target) break;
+        await sleep(200);
+      }
+      if (!target) {
+        state.text = "没找到「" + name + "」（可能已经死了）";
+        state.result = state.text;
+        return;
+      }
+    } else {
+      var seen = false;
+      for (var j = 0; j < 4; j += 1) {
+        if (state.stop) throw new Error("STOP");
+        if (info && info.found) { seen = true; break; }
+        await sleep(150);
+        info = assistProbe(name);
+        if (!info || info.error) { legacy = true; break; }
+      }
+      if (!legacy && !seen) {
+        state.text = "没找到「" + name + "」（可能已经死了）";
+        state.result = state.text;
+        return;
+      }
     }
     var lastTp = 0;
     while (Date.now() < deadline) {
       if (state.stop) throw new Error("STOP");
-      var found = findMonster(name);
-      if (!found) {
-        state.text = "「" + name + "」已死亡，下一只";
-        state.result = state.text;
-        return;
+      if (legacy) {
+        var found = findMonster(name);
+        if (!found) {
+          state.text = "「" + name + "」已死亡，下一只";
+          state.result = state.text;
+          return;
+        }
+        info = { found: true, x: found.x, y: found.y, hp: found.hp, px: null, py: null };
+        var p = playerPos();
+        if (p) { info.px = p.x; info.py = p.y; }
+      } else {
+        info = assistProbe(name);
+        if (!info || info.error) { legacy = true; continue; }
+        if (!info.found) {
+          state.text = "「" + name + "」已死亡，下一只";
+          state.result = state.text;
+          return;
+        }
       }
       // 死亡动画期间 dead 标记可能还没翻转，但 HP 已经归零
-      if (found.hp !== null && found.hp !== undefined && Number(found.hp) <= 0) {
+      if (info.hp !== null && info.hp !== undefined && Number(info.hp) <= 0) {
         state.text = "「" + name + "」HP 归零，下一只";
         state.result = state.text;
         return;
       }
-      var tx = Number(found.x) || 0;
-      var ty = Number(found.y) || 0;
-      var pos = playerPos();
+      var tx = Number(info.x) || 0;
+      var ty = Number(info.y) || 0;
+      var pos = null;
+      if (info.px !== null && info.px !== undefined
+          && info.py !== null && info.py !== undefined) {
+        pos = { x: Number(info.px), y: Number(info.py) };
+      } else {
+        pos = playerPos();
+      }
       var dist = pos ? distTo(pos, tx, ty) : Infinity;
-      if ((lastTp === 0 || dist > 600) && Date.now() - lastTp > 1000 && (tx || ty)) {
+      var firstTp = lastTp === 0;
+      var tooFar = dist > (firstTp ? 300 : 600);
+      if (tooFar && Date.now() - lastTp > 700 && (tx || ty)) {
         await gotoCoord(tx, ty);
         lastTp = Date.now();
       }
-      await sleep(150);
+      await sleep(legacy ? 150 : 80);
     }
     state.text = "「" + name + "」超时未死，先打下一只";
     state.result = state.text;
@@ -1091,10 +1162,11 @@
     if (args && args.length) throw new Error("刷新地图指令不接收参数，请使用「刷新地图()」");
     state.text = "刷新地图（重进当前地图）…";
     var startJs =
-      "window.__zzReloadResult=null;" +
+      "window.__zzReloadPath='';window.__zzReloadResult=null;" +
       "(function(){try{var a=window.__zzAssist;" +
       "if(!a||typeof a.reloadMapNow!=='function'){window.__zzReloadResult='missing';return;}" +
-      "a.reloadMapNow().then(function(r){window.__zzReloadResult=r?'ok':'fail';}," +
+      "a.reloadMapNow({restore:false,timeoutMs:9000}).then(function(r){" +
+      "window.__zzReloadResult=(r?'ok':'fail')+'|'+(window.__zzReloadPath||'');}," +
       "function(e){window.__zzReloadResult='err:'+((e&&e.message)||e)});" +
       "}catch(e){window.__zzReloadResult='err:'+((e&&e.message)||e)}})();'started'";
     var lastResult = "";
@@ -1107,29 +1179,39 @@
         if (state.stop) throw new Error("STOP");
         result = String(evalJs("window.__zzReloadResult||''") || "");
         if (result) break;
-        await sleep(200);
+        await sleep(100);
       }
       lastResult = result;
-      if (result === "ok") {
-        state.text = "地图已刷新，等待怪物重新加载…";
-        for (var i = 0; i < 25; i += 1) {
+      var parts = String(result || "").split("|");
+      var stateWord = parts[0] || "";
+      var pathWord = parts[1] || "";
+      var pathText = pathWord === "luss" ? "（LUSS）" : pathWord === "xiph" ? "（XIPH）" : "";
+      if (stateWord === "ok") {
+        state.text = "地图已刷新" + pathText + "，等待怪物重新加载…";
+        for (var i = 0; i < 40; i += 1) {
           if (state.stop) throw new Error("STOP");
-          if (assistMonsters().length) break;
-          await sleep(200);
+          if (assistMonsterCount() > 0) break;
+          await sleep(100);
         }
-        state.text = "地图刷新完成";
+        state.text = "地图刷新完成" + pathText;
         state.result = state.text;
         return;
       }
-      if (result === "missing") {
+      if (stateWord === "missing") {
         state.text = "当前运行时没有刷新地图入口";
         state.result = state.text;
         return;
       }
-      if (attempt < 2) {
-        // 死亡动画/切图冷却期间游戏可能拒绝，稍等再试
-        state.text = "刷新地图未生效（" + (result || "超时") + "），300ms 后重试…";
-        await sleep(300);
+      // 游戏有时回调失败但地图其实已经重载了：看到活怪就当成功
+      if (assistMonsterCount() > 0) {
+        state.text = "地图刷新完成";
+        state.result = state.text;
+        return;
+      }
+      if (attempt < 2 && (stateWord || attempt === 0)) {
+        // 游戏拒绝（回调 false）就立刻重试；超时只再试一次
+        state.text = "刷新地图未生效（" + (stateWord || "超时") + "），250ms 后重试…";
+        await sleep(250);
         continue;
       }
       break;
@@ -1385,7 +1467,7 @@
   }
 
   window.__zzRun = {
-    v: 5, MAPPING: window.__zzRunMapping || { builds: {} },
+    v: 6, MAPPING: window.__zzRunMapping || { builds: {} },
     MOVE: window.__zzRunMove || {}, snapshot: snapshot,
     start: start, run: run, stop: stop,
     recordStart: recordStart, recordPoll: recordPoll, recordStop: recordStop

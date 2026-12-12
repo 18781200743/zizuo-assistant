@@ -434,16 +434,32 @@
 
     /* 功能玩法：2 列，最后一个占满一行 */
     .feature-grid .btn { padding: 14px 6px; font-size: 14px; }
-    .feature-grid .btn.feature-btn:last-child { grid-column: 1 / -1; }
 
     /* 极速快乐 */
     .fast-bar {
-      display: flex; align-items: center; gap: 8px;
-      flex-wrap: wrap; margin-bottom: 6px;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: center; gap: 8px; margin-bottom: 6px;
     }
     .fast-bar .lab { font-size: 12px; white-space: nowrap; }
-    .fast-bar .num.sel { width: 116px; min-width: 0; padding: 7px 4px; font-size: 13px; }
-    .fast-bar .btn.sm { flex: 0 0 auto; padding: 8px 12px; font-size: 12.5px; }
+    .fast-bar .num.sel {
+      width: 100%; min-width: 0; padding: 8px 4px; font-size: 13px;
+    }
+    .fast-count {
+      font-size: 12px; white-space: nowrap; text-align: right;
+      overflow: hidden; text-overflow: ellipsis;
+      color: #9fd0ff;
+    }
+    body.day .fast-count { color: #1c4f9c; }
+    /* 开始/停止 和 选择怪物：固定两列，永远不会被挤掉 */
+    .fast-actions {
+      display: grid; grid-template-columns: 1fr 1fr;
+      gap: 8px; margin: 2px 0 4px;
+    }
+    .fast-actions .btn {
+      flex: none; width: 100%; padding: 12px 6px;
+      font-size: 14.5px; border-radius: 12px;
+    }
     .fast-check-list {
       display: none; grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px 14px; margin: 8px 0 6px; padding: 10px;
@@ -459,6 +475,23 @@
     .fast-check input { width: 16px; height: 16px; accent-color: #4a9df0; }
     .fast-stat { font-size: 13px; line-height: 1.8; color: #9fd0ff; }
     body.day .fast-stat { color: #1c4f9c; }
+    .fast-limit {
+      display: flex; align-items: center; gap: 6px;
+      flex-wrap: wrap; font-size: 13px; line-height: 1.8;
+      margin: 6px 0 0; color: #9fd0ff;
+    }
+    body.day .fast-limit { color: #1c4f9c; }
+    .fast-limit > * { min-width: 0; }
+    .fast-limit span, .fast-limit label { white-space: nowrap; }
+    .fast-limit .num.mini {
+      width: 72px; min-width: 0; padding: 6px 4px; font-size: 13px;
+      text-align: center;
+    }
+    .fast-hint {
+      font-size: 11px; line-height: 1.5;
+      color: #7fa8d8; margin: 2px 0 4px 2px;
+    }
+    body.day .fast-hint { color: #6b7c96; }
 
     /* 运行命令和功能玩法固定同一排 */
 
@@ -699,7 +732,7 @@
       <div class="sec-title">功能玩法</div>
       <div class="grid feature-grid">
         <button class="btn feature-btn" id="playPlank">跳一跳</button>
-        <button class="btn feature-btn full" id="playFast">极速快乐</button>
+        <button class="btn feature-btn" id="playFast">极速快乐</button>
       </div>
 
       <div class="feature-panel" id="plankPanel">
@@ -717,11 +750,27 @@
             <option value="gold">快乐刷金</option>
             <option value="wood">刷木</option>
           </select>
-          <button class="btn sm" id="fastStart">开始</button>
-          <button class="btn sm" id="fastPick">选择怪物</button>
+          <span class="fast-count" id="fastPickLabel">已选 8 只</span>
         </div>
-        <div class="info" id="fastPickLabel">刷金怪物：8 只</div>
+        <div class="fast-actions">
+          <button class="btn" id="fastStart">开始</button>
+          <button class="btn" id="fastPick">选择怪物</button>
+        </div>
         <div class="fast-check-list" id="fastMonsterList"></div>
+        <div class="fast-limit">
+          <label class="fast-check"><input type="checkbox" id="fastCapOn" checked> 金币上限</label>
+          <input class="num mini" id="fastCap" type="number" value="12000" min="0" max="100000000" step="1000">
+          <span>金币/小时</span>
+        </div>
+        <div class="fast-hint">达到上限后休息，下一个整点自动继续</div>
+        <div class="fast-limit">
+          <span>定时停止</span>
+          <input class="num mini" id="fastTimerH" type="number" value="0" min="0" max="72">
+          <span>时</span>
+          <input class="num mini" id="fastTimerM" type="number" value="0" min="0" max="59">
+          <span>分</span>
+        </div>
+        <div class="fast-hint">0 = 不启用；到点后完全停止，不再自动继续</div>
         <div class="fast-stat" id="fastSession">本轮金币 +0 · 木头 +0</div>
         <div class="fast-stat" id="fastToday">今日金币 +0 · 木头 +0</div>
         <div class="fast-stat" id="fastRate">效率：-- 金币/小时</div>

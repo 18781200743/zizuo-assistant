@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 232
+RUNTIME_VERSION = 233
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 232
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 232;
+  const VERSION = 233;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -4626,42 +4626,57 @@ RUNTIME_JS = r"""
 
   /**
    * 重进地图（主世界）：XIPH(当前地图) 是空操作，改用 LUSS(当前地图, 传送点)，
-   * 这个会真正触发场景重载。回调 6 秒左右返回；拿不到传送点就退回 XIPH。
+   * 这个会真正触发场景重载。回调 6 秒左右返回；拿不到传送点就返回 null 交给调用方兜底。
+   *
+   * restore=false 时重载完直接结束（刷怪脚本下一步会自己瞬移过去，不用先飞回原位）。
    */
-  function reloadByTeleport(holder, cfg, mapId) {
+  function reloadByTeleport(holder, cfg, mapId, restore, timeoutMs) {
     const rl = (mapping().map && mapping().map.reload) || {};
     const api = holder[rl.api || 'LUSS'];
     const pointId = pickTeleportPoint(mapId);
-    if (typeof api !== 'function' || !pointId) {
-      return Promise.resolve(fastEnterMap(holder, cfg, mapId));
-    }
+    if (typeof api !== 'function' || !pointId) return Promise.resolve(null);
     let saved = null;
-    try { saved = teamLeaderSpot(); } catch (_) { saved = null; }
+    if (restore) {
+      try { saved = teamLeaderSpot(); } catch (_) { saved = null; }
+    }
+    const limit = Math.max(2000, Number(timeoutMs) || 12000);
+    const loadingKey = cfg.loading || 'MAOP';
     return new Promise(resolve => {
       let finished = false;
-      const finish = value => { if (!finished) { finished = true; resolve(value); } };
+      let restoreFx = null;
+      const finish = value => {
+        if (finished) return;
+        finished = true;
+        if (restoreFx) { try { restoreFx(); } catch (_) { /* ignore */ } restoreFx = null; }
+        resolve(value);
+      };
+      // 加载页压透明 + 过场 4 倍速：重载本身快不了，但看起来是「瞬间」回来的
+      try { restoreFx = fastTransitionWhile(null); } catch (_) { restoreFx = null; }
       try {
         api.call(holder, mapId, pointId, () => finish(true));
       } catch (_) {
-        finish(false);
+        finish('noload');
         return;
       }
       const t0 = now();
       let sawLoading = false;
       const check = () => {
         if (finished) return;
+        let loading = false;
         try {
           const st = holder[cfg.state];
-          if (st && st.MAOP === true) sawLoading = true;
-        } catch (_) { /* ignore */ }
-        if (sawLoading && now() - t0 > 1200 && !(holder[cfg.state] || {}).MAOP) finish(true);
-        if (now() - t0 > 20000) finish(sawLoading);
-        setTimeout(check, 150);
+          loading = !!(st && st[loadingKey]);
+        } catch (_) { loading = false; }
+        if (loading) sawLoading = true;
+        // 加载标记起来又落下 = 场景已经重载完，不用等那个 6 秒回调
+        if (sawLoading && !loading && now() - t0 > 800) { finish(true); return; }
+        if (now() - t0 > limit) { finish(sawLoading === true); return; }
+        setTimeout(check, 60);
       };
-      setTimeout(check, 200);
+      setTimeout(check, 60);
     }).then(ok => {
       // 重载后落在传送点，把队伍分段瞬移回原来刷怪的位置
-      if (!ok || !saved) return ok;
+      if (ok !== true || !restore || !saved) return ok;
       return new Promise(resolve => {
         const t0 = now();
         const hop = () => {
@@ -4687,13 +4702,14 @@ RUNTIME_JS = r"""
     });
   }
 
-  function fastEnterMap(holder, cfg, mapId) {
+  function fastEnterMap(holder, cfg, mapId, timeoutMs) {
     const name = (cfg && cfg.enter) || 'XIPH';
     if (!holder || typeof holder[name] !== 'function') {
       throw Error('游戏里没有地图重进接口，需要更新映射');
     }
     const mapCfg = mapConfig();
     const before = holder[mapCfg.core];
+    const loadingKey = (cfg && cfg.loading) || 'MAOP';
     let raw = null;
     try { raw = holder[name](mapId); } catch (cause) { throw cause; }
     // 重进期间把加载页压透明（黑屏）+ 过场动画 4 倍速，玩家看不到加载页。
@@ -4710,9 +4726,11 @@ RUNTIME_JS = r"""
                  () => { promiseResult = false; settled = true; });
       }
     } catch (_) { /* ignore */ }
+    const limit = Math.max(3000, Number(timeoutMs) || 12000);
     return new Promise(resolve => {
       const t0 = now();
       let done = false;
+      let sawLoading = false;
       const finish = value => {
         if (done) return;
         done = true;
@@ -4721,22 +4739,30 @@ RUNTIME_JS = r"""
       const check = () => {
         if (done) return;
         let world = null;
+        let loading = false;
         try { world = holder[mapCfg.core]; } catch (_) { world = null; }
+        try {
+          const st = holder[cfg.state];
+          loading = !!(st && st[loadingKey]);
+        } catch (_) { loading = false; }
+        if (loading) sawLoading = true;
         if (world && world !== before) { finish(true); return; }
+        // 加载标记起来又落下：场景已经重载完，不用再等世界对象（个别地图 ZRRU 不换）
+        if (sawLoading && !loading && now() - t0 > 800) { finish(true); return; }
         if (settled) {
           if (promiseResult === true) {
-            // 游戏说成功但世界对象还没换：再等 2 秒看 ZRRU
-            if (now() - t0 > 12000) finish(true);
-            else setTimeout(check, 100);
+            // 游戏说成功但世界对象还没换：再等到超时上限看 ZRRU
+            if (now() - t0 > limit) finish(true);
+            else setTimeout(check, 80);
             return;
           }
           finish(false);
           return;
         }
-        if (now() - t0 > 12000) { finish(false); return; }
-        setTimeout(check, 100);
+        if (now() - t0 > limit) { finish(false); return; }
+        setTimeout(check, 80);
       };
-      setTimeout(check, 100);
+      setTimeout(check, 80);
     });
   }
 
@@ -4984,6 +5010,82 @@ RUNTIME_JS = r"""
     }
   }
 
+  /**
+   * 刷怪探测：只找指定名字的怪，返回最小字段（不排序、不算属性）。
+   * 给「清怪」这种每 80ms 轮询一次的指令用，比 monsters() 轻很多。
+   */
+  function monsterProbe(name) {
+    const empty = { found: false, error: false, name: '', x: 0, y: 0, hp: null, px: null, py: null };
+    try {
+      const mapCfg = mapConfig();
+      const ctx = mapContext();
+      const u = ctx.cfg.unit;
+      const want = String(name || '');
+      if (!want) return empty;
+      let exact = null, partial = null;
+      ctx.units[ctx.cfg.each](function (_index, unit) {
+        if (!unit) return false;
+        if (typeof unit[u.monster] === 'function' && unit[u.monster]() !== true) return false;
+        const point = unit[u.point] || {};
+        const label = String(point.name || '');
+        if (!label) return false;
+        const hit = label === want;
+        if (!hit && label.indexOf(want) < 0) return false;
+        let hp = null;
+        try { if (typeof unit.VTGJ === 'function') hp = unit.VTGJ(); } catch (_) { hp = null; }
+        const row = {
+          name: label,
+          x: Math.round(Number(unit[u.x]) || 0),
+          y: Math.round(Number(unit[u.y]) || 0),
+          hp: Number.isFinite(hp) ? Math.round(hp) : null,
+        };
+        if (hit) { exact = row; return true; }
+        if (!partial) partial = row;
+        return false;
+      });
+      const row = exact || partial;
+      let p = null;
+      try { p = teamLeaderSpot(); } catch (_) { p = null; }
+      return {
+        found: !!row,
+        error: false,
+        name: row ? row.name : '',
+        x: row ? row.x : 0,
+        y: row ? row.y : 0,
+        hp: row ? row.hp : null,
+        px: p ? Math.round(p.x) : null,
+        py: p ? Math.round(p.y) : null,
+      };
+    } catch (_) {
+      return {
+        found: false, error: true, name: '', x: 0, y: 0,
+        hp: null, px: null, py: null,
+      };
+    }
+  }
+
+  /**
+   * 数一下当前地图活着的怪（不算属性、不排序），重进地图后等怪用。
+   */
+  function monsterCount() {
+    try {
+      const mapCfg = mapConfig();
+      const ctx = mapContext();
+      const u = ctx.cfg.unit;
+      let n = 0;
+      ctx.units[ctx.cfg.each](function (_index, unit) {
+        if (!unit) return false;
+        if (typeof unit[u.monster] === 'function' && unit[u.monster]() !== true) return false;
+        if (typeof unit[u.dead] === 'function' && unit[u.dead]()) return false;
+        n += 1;
+        return false;
+      });
+      return n;
+    } catch (_) {
+      return -1;
+    }
+  }
+
   /* ---- 日常任务（任务面板 UI） ---- */
 
   /** 在场景里按名字找节点（浅层守卫，够用）。 */
@@ -5179,14 +5281,17 @@ RUNTIME_JS = r"""
 
 
   /** 立刻重进当前地图（刷怪用），成功返回 true。 */
-  function reloadMapNow() {
+  function reloadMapNow(opts) {
     try {
       const mapCfg = mapConfig();
       const holder = window[mapCfg.holder];
       const st = holder && mapCfg.state ? holder[mapCfg.state] : null;
       const mapId = st && mapCfg.mapId ? st[mapCfg.mapId] : null;
       if (!mapId) return Promise.resolve(false);
-      return fastEnterMap(holder, mapCfg, mapId);
+      // XIPH 重建当前地图实例（ZRRU 换新对象即成功）。
+      // 注意：LUSS 只是「传送到已解锁传送点」，不会重刷怪，别拿它当刷新用。
+      try { window.__zzReloadPath = 'xiph'; } catch (_) { /* ignore */ }
+      return fastEnterMap(holder, mapCfg, mapId, opts && opts.timeoutMs);
     } catch (_) {
       return Promise.resolve(false);
     }
@@ -7389,6 +7494,8 @@ RUNTIME_JS = r"""
     snapshot,
     heroes: heroList,
     monsters: monsterList,
+    monsterProbe,
+    monsterCount,
     muteAllMonsters,
     restoreAllMonsters,
     muteState,
