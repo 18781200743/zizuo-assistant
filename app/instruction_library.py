@@ -18,7 +18,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .config_store import project_root
+from .config_store import FAST_GOLD_MONSTERS, project_root
 
 # 指令分类「全部」用 0 表示
 CATEGORY_ALL = 0
@@ -220,6 +220,93 @@ def delete_user_instruction(title: str) -> List[Dict[str, Any]]:
     rows = [it for it in current if isinstance(it, dict) and str(it.get("title") or "") != title]
     path.write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
     return rows
+
+
+# ---- 极速快乐内置脚本 ----
+# 快乐刷金优先用「我的」里同名的脚本（用户可自己改），没有就用这份兜底。
+FAST_GOLD_TITLE = "初级打金[快乐]"
+FAST_GOLD_FALLBACK = """# 初级打金[快乐]
+# 瞬移到刷新点，清怪会等它死亡并立刻飞下一只；最后刷新地图再循环
+瞬移(-2511,3901)
+清怪(树精长老)
+瞬移(-5478,4667)
+清怪(巨型蜘蛛)
+瞬移(-8677,1828)
+清怪(岩石巨像)
+瞬移(-13571,1372)
+清怪(火焰石像)
+瞬移(-13422,-408)
+清怪(疯牛魔王)
+瞬移(-10645,-2546)
+清怪(剧毒蝎王)
+瞬移(-2815,282)
+清怪(独眼食人魔)
+瞬移(-5897,-1790)
+清怪(树精领主)
+刷新地图()
+循环()"""
+
+FAST_WOOD_SCRIPT = """# 极速快乐·刷木
+采集(木材)
+循环()"""
+
+# 快乐刷金的可选怪物和刷新点（和 config_store.FAST_GOLD_MONSTERS 对应）
+FAST_GOLD_ROUTE = [
+    ("树精长老", -2511, 3901),
+    ("巨型蜘蛛", -5478, 4667),
+    ("岩石巨像", -8677, 1828),
+    ("火焰石像", -13571, 1372),
+    ("疯牛魔王", -13422, -408),
+    ("剧毒蝎王", -10645, -2546),
+    ("独眼食人魔", -2815, 282),
+    ("树精领主", -5897, -1790),
+]
+
+
+def build_fast_gold_script(selected: Optional[List[str]] = None) -> str:
+    """按勾选的怪物生成快乐刷金脚本；一只都没选时返回空字符串。"""
+    names = list(selected) if selected is not None else list(FAST_GOLD_MONSTERS)
+    chosen = set(names)
+    lines = [
+        "# 初级打金[快乐]",
+        "# 只打勾选的怪；打死立刻下一只，最后刷新地图再循环",
+    ]
+    found = 0
+    for name, x, y in FAST_GOLD_ROUTE:
+        if name not in chosen:
+            continue
+        found += 1
+        lines.append("瞬移(%d,%d)" % (x, y))
+        lines.append("清怪(%s)" % name)
+    if not found:
+        return ""
+    lines.append("刷新地图()")
+    lines.append("循环()")
+    return "\n".join(lines)
+
+
+def fast_gold_script(selected: Optional[List[str]] = None) -> str:
+    """取快乐刷金脚本。
+
+    selected 不是 None 时按勾选的怪物生成；None 时沿用以前的行为：
+    优先用户改过的 初级打金[快乐]，否则用内置兜底。
+    """
+    if selected is not None:
+        return build_fast_gold_script(selected)
+    try:
+        library = load_library()
+        for item in library.get("instructions") or []:
+            if str(item.get("title") or "").strip() == FAST_GOLD_TITLE:
+                content = str(item.get("content") or "").strip()
+                if content:
+                    return content
+    except Exception:  # noqa: BLE001
+        pass
+    return FAST_GOLD_FALLBACK
+
+
+def fast_wood_script() -> str:
+    return FAST_WOOD_SCRIPT
 
 
 def definition_map(library: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
