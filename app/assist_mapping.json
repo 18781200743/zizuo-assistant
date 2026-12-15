@@ -1021,7 +1021,17 @@
           "doubleMethod": "QVRI",
           "doubleButton": "QXRJ",
           "claimTimeoutMs": 20000
-        }
+        },
+        "pointId": "PKLJ",
+        "worldPos": "TTPX",
+        "interactId": "ZSKD",
+        "tileScale": "STOR",
+        "tileZero": "ZHCQ",
+        "exhausted": "VAFR",
+        "buttonUnit": "GNBU",
+        "unitFunctionId": "QHUF",
+        "rewardView": "TEKM",
+        "rewardClose": "LLVX"
       },
       "redPacket": {
         "service": "FEPF",
@@ -1838,7 +1848,17 @@
           "doubleMethod": "ODGK",
           "doubleButton": "QXRJ",
           "claimTimeoutMs": 20000
-        }
+        },
+        "pointId": "PRQZ",
+        "worldPos": "PJPC",
+        "interactId": "RDVO",
+        "tileScale": "WESW",
+        "tileZero": "QOPJ",
+        "exhausted": "CQNO",
+        "buttonUnit": "HJZR",
+        "unitFunctionId": "TEQN",
+        "rewardView": "XQYC",
+        "rewardClose": "QRBE"
       },
       "redPacket": {
         "service": "LWTM",

@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 235
+RUNTIME_VERSION = 236
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 235
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 235;
+  const VERSION = 236;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -2716,10 +2716,11 @@ RUNTIME_JS = r"""
 
   /** 自动宝箱服务：当前版本从 LTID 服务表里取 AUYX（SurpriseChest 模块）。 */
   function chestService() {
-    if (chestServiceCache && typeof chestServiceCache.OUSX === 'function') {
+    const info = chestConfig();
+    const openName = info.open || 'OUSX';
+    if (chestServiceCache && typeof chestServiceCache[openName] === 'function') {
       return chestServiceCache;
     }
-    const info = chestConfig();
     const moduleName = info.registryModule || 'chunks:///_virtual/LTID.ts';
     const registryName = info.registry || 'LTID';
     const module = window.System && typeof window.System.get === 'function'
@@ -2729,7 +2730,6 @@ RUNTIME_JS = r"""
     const serviceName = info.service || 'AUYX';
     const service = registry && typeof registry.get === 'function'
       ? registry.get(serviceName) : null;
-    const openName = info.open || 'OUSX';
     if (!service || typeof service[openName] !== 'function') {
       throw Error('当前版本没有找到自动宝箱服务（' + serviceName + '）');
     }
@@ -2772,9 +2772,12 @@ RUNTIME_JS = r"""
   /** 玩家当前世界坐标：优先取当前角色，其次取模板 1 的队长单位。 */
   function chestPlayerPos(view) {
     try {
-      const player = view && view.ZSQK;
-      if (player && typeof player.QFJJ === 'function') {
-        const p = player.QFJJ();
+      const mapCfg = mapConfig();
+      const ctrlKey = mapCfg.playerCtrl || 'ZSQK';
+      const posKey = mapCfg.playerPos || 'QFJJ';
+      const player = view && view[ctrlKey];
+      if (player && typeof player[posKey] === 'function') {
+        const p = player[posKey]();
         if (p && isFinite(Number(p.x)) && isFinite(Number(p.y))) {
           return { x: Number(p.x), y: Number(p.y) };
         }
@@ -2803,8 +2806,12 @@ RUNTIME_JS = r"""
     const y = Number(point.y);
     if (!isFinite(x) || !isFinite(y)) return null;
     if (point.initPos) return { x, y };
-    const scale = Number(tiled && tiled.STOR) || 0.8333333333333334;
-    const zero = Number(tiled && tiled.ZHCQ) || 0;
+    let info = {};
+    try { info = chestConfig(); } catch (_) { info = {}; }
+    const scaleKey = (info && info.tileScale) || 'STOR';
+    const zeroKey = (info && info.tileZero) || 'ZHCQ';
+    const scale = Number(tiled && tiled[scaleKey]) || 0.8333333333333334;
+    const zero = Number(tiled && tiled[zeroKey]) || 0;
     return { x: (x - y) * scale, y: zero - (x + y) / 2 };
   }
 
@@ -2821,20 +2828,23 @@ RUNTIME_JS = r"""
     const player = chestPlayerPos(view);
     if (!player || !tiled) return { best: null, total: list.length, radius: 0 };
     const openedName = info.opened || 'JTFU';
+    const pointKey = info.pointId || 'PKLJ';
+    const posKey = info.worldPos || 'TTPX';
+    const idKey = info.interactId || 'ZSKD';
     const radius = Math.max(1, Number(info.radius) || 320);
     const ts = now();
     let best = null;
     for (let i = 0; i < list.length; i++) {
       const entry = list[i];
-      const pklj = entry.PKLJ;
+      const pklj = entry[pointKey];
       if (!pklj || chestDone[pklj]) continue;
       if (chestRetry[pklj] && chestRetry[pklj] > ts) continue;
       if (typeof service[openedName] === 'function' && service[openedName](ctx.mapId, pklj)) continue;
-      const wp = chestWorldPos(entry.TTPX, tiled);
+      const wp = chestWorldPos(entry[posKey], tiled);
       if (!wp) continue;
       const dist = Math.hypot(wp.x - player.x, wp.y - player.y);
       if (!best || dist < best.dist) {
-        best = { pklj, zskd: entry.ZSKD, dist, within: dist <= radius };
+        best = { pklj, zskd: entry[idKey], dist, within: dist <= radius };
       }
     }
     return { best, total: list.length, radius };
@@ -2847,6 +2857,7 @@ RUNTIME_JS = r"""
     if (!points) return null;
     const prefix = info.pointPrefix || 'chest';
     const openedName = info.opened || 'JTFU';
+    const pointKey = info.pointId || 'PKLJ';
     const ts = now();
     const pick = (list) => {
       if (!list || !list.length) return null;
@@ -2854,7 +2865,7 @@ RUNTIME_JS = r"""
         const entry = list[i];
         if (!entry) continue;
         if (entry.visible === false) continue;
-        const pid = String(entry.pointID || entry.PKLJ || '');
+        const pid = String(entry.pointID || entry[pointKey] || '');
         if (!pid || pid.indexOf(prefix) !== 0) continue;
         if (chestDone[pid]) continue;
         if (chestRetry[pid] && chestRetry[pid] > ts) continue;
@@ -2899,11 +2910,12 @@ RUNTIME_JS = r"""
     const list = byLoc.get(ctx.locId) || [];
     const tiled = ctx.view[info.tiled || 'JRQV'] && ctx.view[info.tiled || 'JRQV'][info.tiledMap || 'BIAY'];
     const player = chestPlayerPos(ctx.view);
+    const pointKey = info.pointId || 'PKLJ';
     const out = [];
     for (let i = 0; i < list.length; i++) {
       const entry = list[i];
       if (!entry) continue;
-      const pid = String(entry.pointID || entry.PKLJ || '');
+      const pid = String(entry.pointID || entry[pointKey] || '');
       if (!prefix || pid.indexOf(prefix) !== 0) continue;
       const wp = chestWorldPos(entry, tiled);
       const dist = (wp && player) ? Math.hypot(wp.x - player.x, wp.y - player.y) : null;
@@ -2934,9 +2946,18 @@ RUNTIME_JS = r"""
   /** 开箱响应里的错误码：0 表示成功；取不到响应时返回 null。 */
   function chestResultCode(res) {
     if (!res || typeof res !== 'object') return null;
-    const honc = res.HONC;
+    let wrapKey = 'HONC';
+    let codeKey = 'YEFP';
+    try {
+      const resp = (mapping() || {}).redPacket && mapping().redPacket.response;
+      if (resp) {
+        wrapKey = resp.wrapper || wrapKey;
+        codeKey = resp.code || codeKey;
+      }
+    } catch (_) { /* 用旧默认值 */ }
+    const honc = res[wrapKey];
     if (!honc || typeof honc !== 'object') return null;
-    const code = Number(honc.YEFP);
+    const code = Number(honc[codeKey]);
     return isFinite(code) ? code : null;
   }
 
@@ -2996,9 +3017,14 @@ RUNTIME_JS = r"""
     return null;
   }
 
-  function chestFindButton(fc) {
+  function chestFindButton(fc, info) {
     const view = chestFindNode(fc.buttonView || 'MapButtonView', true);
     if (!view) return null;
+    const cfgInfo = info || {};
+    const mapCfg = mapConfig();
+    const unitKey = cfgInfo.buttonUnit || 'GNBU';
+    const attrKey = (mapCfg.unit && mapCfg.unit.attribute) || 'FWJW';
+    const funcKey = cfgInfo.unitFunctionId || 'QHUF';
     const prefix = fc.buttonPrefix || 'BuildingButton';
     const compName = fc.buttonComponent || 'PMKC';
     const funcId = Number(fc.functionId) || 0;
@@ -3011,18 +3037,22 @@ RUNTIME_JS = r"""
       for (let j = 0; j < comps.length; j++) {
         try { if (window.cc.js.getClassName(comps[j]) === compName) { comp = comps[j]; break; } } catch (_) {}
       }
-      if (!comp || !comp.GNBU) continue;
+      const unit = comp && comp[unitKey];
+      if (!comp || !unit) continue;
       let qhuf = 0;
-      try { qhuf = Number(comp.GNBU.FWJW && comp.GNBU.FWJW.QHUF) || 0; } catch (_) {}
+      try { qhuf = Number(unit[attrKey] && unit[attrKey][funcKey]) || 0; } catch (_) {}
       if (funcId && qhuf !== funcId) continue;
       const btnNode = (n.children || []).find(k => k && k.name === 'Button') || n;
-      return { node: btnNode, parent: n, unit: comp.GNBU };
+      return { node: btnNode, parent: n, unit };
     }
     return null;
   }
 
   /** 领取后可能弹“获得奖励”页，自动把它点掉。 */
-  function chestCloseRewardPopup() {
+  function chestCloseRewardPopup(info) {
+    const cfgInfo = info || {};
+    const rewardCls = cfgInfo.rewardView || 'TEKM';
+    const closeMethod = cfgInfo.rewardClose || 'LLVX';
     // 「恭喜获得」页：点蒙层空白处关闭
     const modal = chestFindNode('Modal_RewardDisplayView', true);
     if (modal) {
@@ -3038,10 +3068,10 @@ RUNTIME_JS = r"""
       const comps = reward._components || [];
       let comp = null;
       for (let i = 0; i < comps.length; i++) {
-        try { if (window.cc.js.getClassName(comps[i]) === 'TEKM') { comp = comps[i]; break; } } catch (_) {}
+        try { if (window.cc.js.getClassName(comps[i]) === rewardCls) { comp = comps[i]; break; } } catch (_) {}
       }
       try {
-        if (comp && typeof comp.LLVX === 'function') comp.LLVX();
+        if (comp && typeof comp[closeMethod] === 'function') comp[closeMethod]();
         else reward.emit('click', comp || reward);
         return true;
       } catch (_) { /* 继续兜底 */ }
@@ -3107,18 +3137,19 @@ RUNTIME_JS = r"""
     const ts = now();
     if (chestFuncBusy && ts > chestFuncUntil) chestFuncBusy = false;
     if (ts < chestCloseUntil) {
-      if (!chestFuncBusy && chestCloseRewardPopup()) chestCloseUntil = now() + 600;
+      if (!chestFuncBusy && chestCloseRewardPopup(info)) chestCloseUntil = now() + 600;
       return true;
     }
     if (ts < chestFuncScanAt) return chestFuncBusy;
     chestFuncScanAt = ts + 350;
     if (chestFuncBusy) return true;
 
+    const exhaustedName = info.exhausted || 'VAFR';
     const preview = chestFindPreview(fc);
     if (preview) {
-      if (typeof service.VAFR === 'function') {
+      if (typeof service[exhaustedName] === 'function') {
         try {
-          if (service.VAFR()) { box.reason = '宝箱次数已用完'; return true; }
+          if (service[exhaustedName]()) { box.reason = '宝箱次数已用完'; return true; }
         } catch (_) { /* ignore */ }
       }
       // 有双倍按钮就先双倍，没有了再普通领取
@@ -3148,13 +3179,13 @@ RUNTIME_JS = r"""
       return true;
     }
 
-    if (typeof service.VAFR === 'function') {
+    if (typeof service[exhaustedName] === 'function') {
       try {
-        if (service.VAFR()) { box.reason = '宝箱次数已用完'; return true; }
+        if (service[exhaustedName]()) { box.reason = '宝箱次数已用完'; return true; }
       } catch (_) { /* ignore */ }
     }
 
-    const btn = chestFindButton(fc);
+    const btn = chestFindButton(fc, info);
     if (btn) {
       if (ts < box.nextAt) return true;
       box.nextAt = ts + Math.max(600, Number(fc.intervalMs) || 1200);
