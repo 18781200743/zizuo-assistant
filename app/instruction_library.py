@@ -309,6 +309,76 @@ def fast_wood_script() -> str:
     return FAST_WOOD_SCRIPT
 
 
+FAST_MEAT_HEADER = "# 极速快乐·刷肉"
+
+
+def build_fast_meat_script(route_text: str) -> str:
+    """按「怪物名[,x,y]」或纯「x,y」一行一个生成刷肉脚本。
+
+    - `怪物名,x,y`：瞬移到点 → 清怪(名字) → 等 0.5 秒拾肉；
+    - 纯 `x,y`：只瞬移到点，不指定怪名，让英雄自己打，等 1 秒；
+    - 只有 `怪物名`：只清怪，不先瞬移。
+    """
+    lines = [
+        FAST_MEAT_HEADER,
+        "# 瞬移到点位；有怪名就清怪，纯坐标就让英雄自己打；最后刷新地图再循环",
+    ]
+    count = 0
+    for raw in str(route_text or "").replace("，", ",").replace("、", ",").splitlines():
+        text = raw.strip()
+        if not text or text.startswith("#"):
+            continue
+        parts = [part.strip() for part in text.split(",")]
+        name = ""
+        x = y = None
+
+        def _num(value: str):
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        if len(parts) >= 3:
+            name = parts[0]
+            x = _num(parts[1])
+            y = _num(parts[2])
+            if x is None or y is None:
+                x = y = None
+        elif len(parts) == 2:
+            first = _num(parts[0])
+            second = _num(parts[1])
+            if first is not None and second is not None:
+                # 纯坐标 x,y
+                x, y, name = first, second, ""
+            else:
+                name = parts[0]
+        elif len(parts) == 1:
+            name = parts[0]
+        else:
+            continue
+
+        if x is not None and y is not None:
+            lines.append("瞬移(%d,%d)" % (round(x), round(y)))
+        if name:
+            lines.append("清怪(%s)" % name)
+            lines.append("等待(0.5)")
+        elif x is not None and y is not None:
+            # 只记坐标：到点后让英雄自己打，留一点时间
+            lines.append("等待(1)")
+        else:
+            continue
+        count += 1
+    if not count:
+        return ""
+    lines.append("刷新地图()")
+    lines.append("循环()")
+    return "\n".join(lines)
+
+
+def fast_meat_script(route_text: str) -> str:
+    return build_fast_meat_script(route_text)
+
+
 def definition_map(library: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     rows: Dict[str, Dict[str, Any]] = {}
     for item in library.get("definitions") or []:

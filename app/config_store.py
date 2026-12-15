@@ -21,6 +21,9 @@ FAST_GOLD_MONSTERS = [
     "树精领主",
 ]
 
+# 旧默认 BOSS 关键字（含「领主/魔王/君主」，会误判普通怪）；用于自动迁移
+_LEGACY_BOSS_KEYWORDS = ["BOSS", "Boss", "boss", "首领", "魔王", "君主", "领主", "大魔王"]
+
 DEFAULT_ASSIST: Dict[str, Any] = {
     # 小怪 / BOSS 死亡后各等多少秒再重进地图
     "mob_seconds": 1,
@@ -34,12 +37,22 @@ DEFAULT_ASSIST: Dict[str, Any] = {
     # 极速快乐·每小时金币上限：达到后休息到下一个整点自动继续（0 = 不限）
     "fast_gold_cap_enabled": True,
     "fast_gold_cap": 12000,
+    # 极速快乐·刷肉：一行一个「怪物名,x,y」（x,y 可省略），和刷金一样瞬移→清怪
+    "fast_meat_route": "",
+    # 定时开始：从点「开始」算，多少分钟后才真正开始（0 = 立即）
+    "fast_start_delay_minutes": 0,
     # 极速快乐·定时停止（分钟，0 = 不启用）
     "fast_timer_minutes": 0,
+    # 定时关机（从点开始算，分钟，0 = 不启用；和定时停止相互独立）
+    "fast_shutdown_minutes": 0,
+    # 旧版：定时到点后关闭电脑（保留兼容，不再使用）
+    "fast_timer_shutdown": False,
     # 自动宝箱：每 8 秒检查当前地图的 BOSS 掉落宝箱并自动开箱
     "chest_enabled": False,
     # 解锁迷雾：隐藏当前地图的雾层（客户端显示，不改服务器数据）
     "fog_enabled": False,
+    # 只让 BOSS 打我：小怪隐身 + 小怪配置索敌改 0，BOSS 保持原样（只改客户端显示/配置）
+    "mob_only_boss": False,
     # 开关状态：重启工具后自动恢复（以前重启就变「已关闭」）
     "mob_enabled": False,
     "boss_enabled": False,
@@ -66,7 +79,9 @@ DEFAULT_ASSIST: Dict[str, Any] = {
     # 自动复活开关：重启助手后按这里恢复（之前重启一律被关掉）
     "revive_enabled": False,
     # BOSS 判定：怪物名包含这些关键字；也可以直接用怪物编号
-    "boss_keywords": ["BOSS", "Boss", "boss", "首领", "魔王", "君主", "领主", "大魔王"],
+    # 注意：不要放「领主/魔王/君主」这类词——「骷髅领主」这种普通怪会被误判成 BOSS。
+    # 名字里没带 BOSS 的真 BOSS，运行时会用「血量 >= 50 万」兜底识别。
+    "boss_keywords": ["BOSS", "Boss", "boss", "首领", "精英", "elite", "精英怪", "头目"],
     "boss_ids": [],
     # 字段名覆盖：游戏改名后在这里填 {"redClaim": "新的方法名"} 即可，不用改代码
     "names": {},
@@ -105,7 +120,8 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
                 continue
             item = value[key]
             if key in ("mob_enabled", "boss_enabled", "revive_enabled", "chest_enabled",
-                       "fog_enabled", "fast_gold_cap_enabled"):
+                       "fog_enabled", "mob_only_boss", "fast_gold_cap_enabled",
+                       "fast_timer_shutdown"):
                 data[key] = bool(item)
             elif key in ("mob_seconds", "boss_seconds"):
                 try:
@@ -197,8 +213,28 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
                     data[key] = max(0, min(72 * 60, int(round(float(item)))))
                 except (TypeError, ValueError):
                     continue
+            elif key == "fast_shutdown_minutes":
+                try:
+                    data[key] = max(0, min(72 * 60, int(round(float(item)))))
+                except (TypeError, ValueError):
+                    continue
+            elif key == "fast_start_delay_minutes":
+                try:
+                    data[key] = max(0, min(72 * 60, int(round(float(item)))))
+                except (TypeError, ValueError):
+                    continue
+            elif key == "fast_meat_route":
+                if isinstance(item, str):
+                    data[key] = item.strip()[:8000]
             elif key == "auto_open_window":
                 data[key] = bool(item)
+    # 旧默认把「领主/魔王/君主」当 BOSS 关键字，会把「骷髅领主」这类普通怪误判；
+    # 没改过这一项的用户自动换成新默认（改过的保留自定义）。
+    stored_keywords = data.get("boss_keywords")
+    if isinstance(stored_keywords, list):
+        cleaned = [str(x).strip() for x in stored_keywords if str(x).strip()]
+        if cleaned == _LEGACY_BOSS_KEYWORDS:
+            data["boss_keywords"] = list(DEFAULT_ASSIST["boss_keywords"])
     return data
 
 

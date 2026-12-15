@@ -62,7 +62,9 @@ DEAD_NAMES = {
 # 映射里有的旧名，代码里只作为兜底默认值保留。
 # XRFZ 是引擎侧角色 ID 字段，不在任何 bundle 里出现，作为兜底保留。
 FALLBACK_NAMES = {"PLVT", "EFDX", "YLYI", "CLRB", "GUJG", "ADUX", "WUZI", "ZAVH",
-                  "XRFZ", "MKCS", "FYYQ"}
+                  "XRFZ", "MKCS", "FYYQ",
+                  # 单位表现/判断的可选兜底：OSRU=是否 BOSS，YQWQ=视图里的单位模型
+                  "OSRU", "YQWQ"}
 
 
 def mapping_names() -> set[str]:

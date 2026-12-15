@@ -633,7 +633,15 @@ def _js_collect_target(
     var scene = window.cc && window.cc.director && window.cc.director.getScene();
     if(!holder || !scene) return JSON.stringify({error:'no game'});
     var view = holder[mc.scene || 'WCPY'];
-    var player = view && view.ZSQK && typeof view.ZSQK.QFJJ === 'function' ? view.ZSQK.QFJJ() : null;
+    var pCtrl = mc.playerCtrl || 'ZSQK';
+    var pPos = mc.playerPos || 'QFJJ';
+    var player = view && view[pCtrl] && typeof view[pCtrl][pPos] === 'function' ? view[pCtrl][pPos]() : null;
+    var unitTag = (mc.unit && mc.unit.tag) || 'ZWSH';
+    var unitPoint = (mc.unit && mc.unit.point) || 'VIXF';
+    var unitId = (mc.unit && mc.unit.id) || 'GPVD';
+    var unitPosFn = mc.unitPosMethod || 'QFJJ';
+    var actorList = ct.actorList || 'UDUU';
+    var tiledMapKey = (b.chest && b.chest.tiledMap) || 'BIAY';
     var core = holder[mc.core || 'CYBM'];
     var mgr = core && typeof core[mc.manager || 'IVCD'] === 'function' ? core[mc.manager || 'IVCD']() : null;
     var units = mgr && typeof mgr[mc.container || 'NNOO'] === 'function' ? mgr[mc.container || 'NNOO']() : null;
@@ -694,12 +702,12 @@ def _js_collect_target(
       for(var i=0;i<all.length;i++){
         var u = all[i];
         if(!u) continue;
-        if(String(u.ZWSH || '') !== 'Monster') continue;
-        var name = String((u.VIXF && u.VIXF.name) || '');
+        if(String(u[unitTag] || '') !== 'Monster') continue;
+        var name = String((u[unitPoint] && u[unitPoint].name) || '');
         var hit = false;
         for(var j=0;j<bossWords.length;j++){ if(name.indexOf(bossWords[j]) >= 0){ hit = true; break; } }
         if(!hit) continue;
-        var q = null; try{ q = u.QFJJ ? u.QFJJ() : null; }catch(e){ q = null; }
+        var q = null; try{ q = typeof u[unitPosFn] === 'function' ? u[unitPosFn]() : null; }catch(e){ q = null; }
         if(!q || !isFinite(q.x) || !isFinite(q.y)) q = { x: Number(u.ADUX), y: Number(u.WUZI) };
         if(!q || !isFinite(q.x) || !isFinite(q.y)) continue;
         if(Math.hypot(q.x - x, q.y - y) <= %d) return true;
@@ -714,11 +722,11 @@ def _js_collect_target(
       if(!isC) return false;
       var isH = false; try{ isH = typeof u[ct.isHero || 'JOJN'] === 'function' && !!u[ct.isHero || 'JOJN'](); }catch(e){}
       if(isH) return false;
-      var q = null; try{ q = u.QFJJ ? u.QFJJ() : null; }catch(e){ q = null; }
+      var q = null; try{ q = typeof u[unitPosFn] === 'function' ? u[unitPosFn]() : null; }catch(e){ q = null; }
       if(!q || !isFinite(q.x) || !isFinite(q.y)) q = { x: Number(u.ADUX), y: Number(u.WUZI) };
       if(!q || !isFinite(q.x) || !isFinite(q.y)) return false;
       if(skipped(q.x, q.y)) return false;
-      var name = String((u.VIXF && u.VIXF.name) || '');
+      var name = String((u[unitPoint] && u[unitPoint].name) || '');
       var dropList = dropNames(u);
       var names = [name].concat(dropList);
       if(activityOnly){
@@ -748,7 +756,7 @@ def _js_collect_target(
       // 服务端下发为“可采集”的单位就直接用它的坐标；有些活动物品没有可见节点。
       if(bossNear(q.x, q.y)){ bossSkip += 1; return false; }
       var d = Math.hypot(q.x - player.x, q.y - player.y);
-      if(!best || d < best.d) best = { x:q.x, y:q.y, d:d, name:name, pid:(u.VIXF && u.VIXF.pointID) || '', node:node?String(node.name || ''):'', hasNode:!!node, eid:Number(u.GPVD) || 0 };
+      if(!best || d < best.d) best = { x:q.x, y:q.y, d:d, name:name, pid:(u[unitPoint] && u[unitPoint].pointID) || '', node:node?String(node.name || ''):'', hasNode:!!node, eid:Number(u[unitId]) || 0 };
       return false;
     });
     // 活动物通常对应静态点位表里的一条“XX初始点位”记录，用坐标反查活动名（如“希腊神殿”）。
@@ -756,8 +764,8 @@ def _js_collect_target(
     if(best && activityOnly){
       try{
         var mapView = view && view[mc.mapView || 'KBCW'];
-        var B = mapView && mapView.BIAY;
-        var arr = B && B.UDUU && B.UDUU.objects;
+        var B = mapView && mapView[tiledMapKey];
+        var arr = B && B[actorList] && B[actorList].objects;
         if(arr){
           for(var gi=0; gi<arr.length; gi++){
             var po = arr[gi];
@@ -818,16 +826,21 @@ def _js_activity_static(mapping: Dict[str, Any], section: int, group: str) -> st
     var m = %s;
     var b = (m.builds || {})[m.current] || {};
     var mc = b.map || {};
+    var ct = b.collect || {};
     var holder = window[mc.holder || 'LNRV'];
     var scene = holder && holder[mc.scene || 'WCPY'];
     var view = scene && scene[mc.mapView || 'KBCW'];
-    var B = view && view.BIAY;
-    var arr = B && B.UDUU && B.UDUU.objects;
+    var tiledMapKey = (b.chest && b.chest.tiledMap) || 'BIAY';
+    var actorList = ct.actorList || 'UDUU';
+    var pCtrl = mc.playerCtrl || 'ZSQK';
+    var pPos = mc.playerPos || 'QFJJ';
+    var B = view && view[tiledMapKey];
+    var arr = B && B[actorList] && B[actorList].objects;
     if(!arr) return JSON.stringify({error:'no point table'});
     var section = %d;
     var group = %s;
     var player = null;
-    try{ player = scene.ZSQK.QFJJ(); }catch(e){ player = null; }
+    try{ player = scene[pCtrl][pPos](); }catch(e){ player = null; }
     var out = [];
     for(var i=0;i<arr.length;i++){
       var o = arr[i];
@@ -896,11 +909,16 @@ class InstructionRunner:
         self._lock = threading.Lock()
         self._mapping: Dict[str, Any] = {}
         self.running = False
+        self.last_ok = False
+        self.last_message = ""
         self.title = ""
         self.record_coords = False
         self.recorded_coords: List[Dict[str, Any]] = []
         # 极速快乐统计：本轮成功采到的木材数量（UI 读取）
         self.fast_wood = 0
+        # 极速快乐·刷肉：按掉落名「肉块」累计（UI 读取）
+        self.fast_meat = 0
+        self._meat_seen_t = 0
         # 默认按“当前位置最近的活动物”采集；全地图静态点排查需显式开启
         self.full_map_collect = False
 
@@ -988,6 +1006,52 @@ class InstructionRunner:
             time.sleep(min(0.1, left))
         raise _Stopped()
 
+    def reset_meat_watch(self) -> None:
+        """从当前时间开始统计肉块，之前拾取的不算。"""
+        self._meat_seen_t = int(time.time() * 1000)
+
+    def drain_meat_drops(self) -> int:
+        """把新的「肉块」掉落加进 fast_meat，返回累计值。
+
+        采集监听会把游戏自己拾取的掉落记进 window.__zzCollectLog（按掉落名），
+        这里只读新增事件，避免重复累加。
+        """
+        try:
+            raw = str(self._eval("JSON.stringify(window.__zzCollectLog||[])") or "[]")
+            events = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            return self.fast_meat
+        if not isinstance(events, list):
+            return self.fast_meat
+        added = 0
+        seen = int(self._meat_seen_t or 0)
+        newest = seen
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            try:
+                t = int(ev.get("t") or 0)
+            except (TypeError, ValueError):
+                t = 0
+            if t <= seen:
+                continue
+            if t > newest:
+                newest = t
+            for drop in ev.get("drops") or []:
+                if not isinstance(drop, dict):
+                    continue
+                name = str(drop.get("name") or "")
+                if "肉" not in name:
+                    continue
+                try:
+                    count = int(drop.get("count") or 1)
+                except (TypeError, ValueError):
+                    count = 1
+                added += max(1, count)
+        self._meat_seen_t = newest
+        self.fast_meat += added
+        return self.fast_meat
+
     def _run(
         self,
         title: str,
@@ -1068,6 +1132,8 @@ class InstructionRunner:
                 pass
             with self._lock:
                 self.running = False
+            self.last_ok = bool(ok)
+            self.last_message = str(message or "")
             self._log_line(("✔ " if ok else "■ ") + message)
             self._on_finished(ok, message)
 
@@ -2140,18 +2206,22 @@ class InstructionRunner:
         mc = build.get("map") or {}
         holder = str(mc.get("holder") or "LNRV")
         scene = str(mc.get("scene") or "WCPY")
+        # 视图里的玩家控制器 + 取坐标方法（游戏每版会重命名，不能写死）
+        ctrl = str(mc.get("playerCtrl") or "ZSQK")
+        pos_fn = str(mc.get("playerPos") or "QFJJ")
         expr = (
-            "(function(){try{var w=window[%s];var v=w&&w[%s];"
-            "if(!v||!v.ZSQK||typeof v.ZSQK.QFJJ!=='function')return '';"
-            "var p=v.ZSQK.QFJJ();"
+            "(function(){try{var w=window[%s];var v=w&&w[%s];var c=v&&v[%s];"
+            "if(!c||typeof c[%s]!=='function')return '';"
+            "var p=c[%s]();"
             "if(!p||!isFinite(p.x)||!isFinite(p.y))return '';"
             "return JSON.stringify({x:Number(p.x),y:Number(p.y)});}catch(e){return ''}})()"
-            % (json.dumps(holder), json.dumps(scene))
+            % (json.dumps(holder), json.dumps(scene), json.dumps(ctrl),
+               json.dumps(pos_fn), json.dumps(pos_fn))
         )
         try:
             raw = str(self._eval(expr) or "")
             info = json.loads(raw) if raw.startswith("{") else {}
-        except (TypeError, ValueError):
+        except Exception:  # noqa: BLE001
             return None
         if "x" not in info or "y" not in info:
             return None
@@ -2168,6 +2238,10 @@ class InstructionRunner:
                 )
                 or "{}"
             )
+        except Exception:  # noqa: BLE001
+            # 页面刚刷新/正忙时 CDP 偶发超时：当本次瞬移没发出去，不要让整条脚本停掉
+            return False
+        try:
             info = json.loads(raw) if raw.startswith("{") else {}
         except (TypeError, ValueError):
             return None
@@ -2242,7 +2316,7 @@ class InstructionRunner:
                     or "{}"
                 )
                 info = json.loads(raw) if raw.startswith("{") else {}
-            except (TypeError, ValueError):
+            except Exception:  # noqa: BLE001
                 return False
             if not info.get("ok"):
                 return False

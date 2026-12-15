@@ -1,1 +1,1 @@
-window.ZZ_APP_VERSION = "2026.12.12";
+window.ZZ_APP_VERSION = "2026.12.15";

@@ -7,6 +7,8 @@ import csv
 import os
 import json
 import queue
+import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -41,6 +43,7 @@ from .instruction_library import (
     FAST_GOLD_ROUTE,
     convert_to_coords,
     fast_gold_script,
+    fast_meat_script,
     fast_wood_script,
     format_content,
     library_instructions,
@@ -1761,10 +1764,29 @@ class AppUI:
         self.assist_chest_check.pack(side=tk.LEFT, padx=(14, 0))
         self.assist_chest_status = tk.StringVar(value="尚未开启")
 
+        # 小怪隐身 + 小怪配置索敌 0，BOSS 保持原样；只改客户端显示/配置，不改伤害数值
+        self._mob_only_toggle_pending = 0.0
+        self.assist_mob_only_var = tk.BooleanVar(value=False)
+        self.assist_mob_only_check = ttk.Checkbutton(
+            refresh, text="只让 BOSS 打我（小怪隐身+不索敌）",
+            variable=self.assist_mob_only_var,
+            command=lambda: self.toggle_assist("mobOnly"),
+        )
+        self.assist_mob_only_check.grid(
+            row=2, column=0, columnspan=2, sticky=tk.W, pady=(8, 0)
+        )
+        self.assist_mob_only_status = tk.StringVar(
+            value="默认关闭；只改客户端显示和配置，不改伤害数值"
+        )
+        ttk.Label(
+            refresh, textvariable=self.assist_mob_only_status,
+            foreground="#9fb0c9", wraplength=430, justify=tk.LEFT,
+        ).grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(2, 0))
+
         self.assist_gold_var = tk.StringVar(value="BOSS 金币 0")
         ttk.Label(
             refresh, textvariable=self.assist_gold_var, foreground="#fbbf24"
-        ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+        ).grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
 
         # ---------- 红包 ----------
         free = ttk.LabelFrame(parent, text="红包", padding=6)
@@ -2477,7 +2499,7 @@ class AppUI:
             textvariable=self.assist_fast_mode_var,
             state="readonly",
             width=10,
-            values=("快乐刷金", "刷木"),
+            values=("快乐刷金", "刷木", "刷肉"),
         )
         self.assist_fast_mode_box.grid(row=0, column=1, sticky=tk.W, padx=6)
         self.assist_fast_mode_box.bind(
@@ -2496,9 +2518,10 @@ class AppUI:
         )
         self.assist_fast_monsters_btn.grid(row=0, column=3, sticky=tk.W, padx=(6, 0))
         self.assist_fast_monsters_var = tk.StringVar(value="刷金怪物：8 只")
-        ttk.Label(
+        self.assist_fast_monsters_label = ttk.Label(
             fast, textvariable=self.assist_fast_monsters_var, foreground="#1a4d8f",
-        ).grid(row=0, column=4, sticky=tk.W, padx=6)
+        )
+        self.assist_fast_monsters_label.grid(row=0, column=4, sticky=tk.W, padx=6)
 
         # 勾选怪物：直接在这下面勾，不做弹框
         self._fast_monster_vars: Dict[str, tk.BooleanVar] = {}
@@ -2530,6 +2553,7 @@ class AppUI:
         self.assist_fast_timer_m_var = tk.StringVar(value=str(_timer_minutes % 60))
         limit_row = ttk.Frame(fast)
         limit_row.grid(row=2, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        self.assist_fast_cap_frame = limit_row
         ttk.Checkbutton(
             limit_row,
             text="每小时金币上限",
@@ -2539,8 +2563,25 @@ class AppUI:
         entry_cap = ttk.Entry(limit_row, textvariable=self.assist_fast_cap_var, width=8)
         entry_cap.pack(side=tk.LEFT, padx=(4, 2))
         ttk.Label(limit_row, text="金币（达到后休息到下一个整点自动继续）").pack(side=tk.LEFT)
+        _start_minutes = int(self._fast_limit_cfg().get("start_delay_minutes") or 0)
+        self.assist_fast_start_h_var = tk.StringVar(value=str(_start_minutes // 60))
+        self.assist_fast_start_m_var = tk.StringVar(value=str(_start_minutes % 60))
+        start_row = ttk.Frame(fast)
+        start_row.grid(row=3, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
+        ttk.Label(start_row, text="定时开始").pack(side=tk.LEFT)
+        entry_sth = ttk.Entry(
+            start_row, textvariable=self.assist_fast_start_h_var, width=4
+        )
+        entry_sth.pack(side=tk.LEFT, padx=(4, 1))
+        ttk.Label(start_row, text="小时").pack(side=tk.LEFT)
+        entry_stm = ttk.Entry(
+            start_row, textvariable=self.assist_fast_start_m_var, width=4
+        )
+        entry_stm.pack(side=tk.LEFT, padx=(8, 1))
+        ttk.Label(start_row, text="分钟（0 = 立即开始）").pack(side=tk.LEFT)
+
         timer_row = ttk.Frame(fast)
-        timer_row.grid(row=3, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
+        timer_row.grid(row=4, column=0, columnspan=5, sticky=tk.W, pady=(2, 0))
         ttk.Label(timer_row, text="定时停止").pack(side=tk.LEFT)
         entry_h = ttk.Entry(timer_row, textvariable=self.assist_fast_timer_h_var, width=4)
         entry_h.pack(side=tk.LEFT, padx=(4, 1))
@@ -2548,15 +2589,45 @@ class AppUI:
         entry_m = ttk.Entry(timer_row, textvariable=self.assist_fast_timer_m_var, width=4)
         entry_m.pack(side=tk.LEFT, padx=(8, 1))
         ttk.Label(timer_row, text="分钟（0 = 不启用）").pack(side=tk.LEFT)
-        for _w in (entry_cap, entry_h, entry_m):
+
+        shutdown_row = ttk.Frame(fast)
+        shutdown_row.grid(row=5, column=0, columnspan=5, sticky=tk.W, pady=(2, 0))
+        _shutdown_minutes = int(self._fast_limit_cfg().get("shutdown_minutes") or 0)
+        self.assist_fast_shutdown_h_var = tk.StringVar(
+            value=str(_shutdown_minutes // 60)
+        )
+        self.assist_fast_shutdown_m_var = tk.StringVar(
+            value=str(_shutdown_minutes % 60)
+        )
+        ttk.Label(shutdown_row, text="定时关机").pack(side=tk.LEFT)
+        entry_sh = ttk.Entry(
+            shutdown_row, textvariable=self.assist_fast_shutdown_h_var, width=4
+        )
+        entry_sh.pack(side=tk.LEFT, padx=(4, 1))
+        ttk.Label(shutdown_row, text="小时").pack(side=tk.LEFT)
+        entry_sm = ttk.Entry(
+            shutdown_row, textvariable=self.assist_fast_shutdown_m_var, width=4
+        )
+        entry_sm.pack(side=tk.LEFT, padx=(8, 1))
+        ttk.Label(shutdown_row, text="分钟（0 = 不启用）").pack(side=tk.LEFT)
+        ttk.Button(
+            shutdown_row, text="取消关机", width=9, command=self.cancel_shutdown,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        self.assist_fast_shutdown_tip = tk.StringVar(value="定时关机：未设置")
+        ttk.Label(
+            fast, textvariable=self.assist_fast_shutdown_tip,
+            foreground="#64748b",
+        ).grid(row=6, column=0, columnspan=5, sticky=tk.W, pady=(2, 0))
+
+        for _w in (entry_cap, entry_h, entry_m, entry_sh, entry_sm, entry_sth, entry_stm):
             _w.bind("<FocusOut>", lambda _e: self._on_fast_limit_change())
             _w.bind("<Return>", lambda _e: self._on_fast_limit_change())
 
-        self.assist_fast_gold_var = tk.StringVar(value="本轮金币 +0 · 木头 +0")
-        self.assist_fast_today_var = tk.StringVar(value="今日金币 +0 · 木头 +0")
+        self.assist_fast_gold_var = tk.StringVar(value="本轮金币 +0")
+        self.assist_fast_today_var = tk.StringVar(value="今日金币 +0")
         self.assist_fast_rate_var = tk.StringVar(value="效率：-- 金币/小时")
         fast_stats = ttk.Frame(fast)
-        fast_stats.grid(row=4, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        fast_stats.grid(row=7, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
         ttk.Label(
             fast_stats, textvariable=self.assist_fast_gold_var, foreground="#b45309",
         ).pack(anchor=tk.W)
@@ -2570,11 +2641,15 @@ class AppUI:
         ttk.Label(
             fast, textvariable=self.assist_fast_status, foreground="#475569",
             wraplength=440, justify=tk.LEFT,
-        ).grid(row=5, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
+        ).grid(row=8, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
 
         # 极速快乐运行状态（toggle_fast_farm / _update_fast_farm_stats 里读写）
         self._fast_running = False
         self._fast_resting = False
+        self._fast_waiting = False
+        self._fast_start_at = 0.0
+        self._fast_wait_mode = ""
+        self._fast_wait_content = ""
         self._fast_restart_at = 0.0
         self._fast_stop_at = 0.0
         self._fast_content = ""
@@ -2582,10 +2657,15 @@ class AppUI:
         self._fast_auto = False
         self._fast_auto_at = 0.0
         self._fast_mode = ""
+        self._shutdown_after_id = None
+        self._shutdown_at = 0.0
+        self._fast_shutdown_at = 0.0
         self._fast_gold_earned = 0
         self._fast_gold_last = None
         self._fast_wood_base = 0
         self._fast_wood_last = 0
+        self._fast_meat_base = 0
+        self._fast_meat_last = 0
         self._fast_started_at = 0.0
         self._fast_elapsed = 0.0
         self._fast_rate_frozen = False
@@ -4346,6 +4426,18 @@ class AppUI:
                     fog_status.set("正在恢复上次的解锁状态…")
             except Exception:  # noqa: BLE001
                 pass
+        if cfg.get("mob_only_boss"):
+            try:
+                self.assist.set_feature("mobOnly", True)
+                self._mob_only_toggle_pending = time.monotonic() + 1.5
+                mob_only_var = getattr(self, "assist_mob_only_var", None)
+                mob_only_status = getattr(self, "assist_mob_only_status", None)
+                if mob_only_var is not None:
+                    mob_only_var.set(True)
+                if mob_only_status is not None:
+                    mob_only_status.set("正在恢复上次的开启状态…")
+            except Exception:  # noqa: BLE001
+                pass
 
     def _auto_connect_assist(self) -> None:
         """界面一打开就连上（和参考工具一样，不需要「启动辅助」这一步）。"""
@@ -4478,19 +4570,11 @@ class AppUI:
         self.append_log("游戏辅助已停止（页面里的开关状态会在下次连接时恢复）")
 
     def stop_all_assist(self) -> None:
-        if getattr(self, "_fast_running", False):
-            try:
-                self.instruction_runner.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            self._fast_running = False
-            try:
-                self.assist_fast_btn.configure(text="开始")
-                self.assist_fast_mode_box.configure(state="readonly")
-            except tk.TclError:
-                pass
-            self._save_fast_daily()
-            self.assist_fast_status.set("已停止")
+        if getattr(self, "_fast_waiting", False):
+            self._cancel_fast_wait()
+        if (getattr(self, "_fast_running", False)
+                or getattr(self, "_fast_resting", False)):
+            self._stop_fast_farm_hard("已停止")
         self.assist.stop_all()
         self.append_log("已发送：全部关闭")
 
@@ -4588,6 +4672,46 @@ class AppUI:
                 self.append_log(
                     f"已发送：{'小怪' if feature == 'mob' else 'BOSS'} 死亡后等待 {seconds:g} 秒重进地图"
                 )
+            return
+
+        if feature == "mobOnly":
+            enabled = bool(self.assist_mob_only_var.get())
+            if enabled:
+                # 和「视野修改」互斥：先把手动视野关掉，避免两边抢同一个字段
+                vision_on = bool((((state.get("combat") or {}).get("vision")) or {}).get("enabled"))
+                if vision_on:
+                    try:
+                        self.assist.set_feature("vision", -1)
+                    except Exception:  # noqa: BLE001
+                        pass
+            try:
+                self.assist.set_feature("mobOnly", enabled)
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self.assist_mob_only_var.set(not enabled)
+                except tk.TclError:
+                    pass
+                self.assist_mob_only_status.set("失败：%s" % exc)
+                return
+            self._mob_only_toggle_pending = time.monotonic() + 1.5
+            try:
+                self.assist_mob_only_status.set(
+                    "正在开启：小怪隐身+不索敌，BOSS 保留…" if enabled
+                    else "正在关闭：小怪恢复显示和索敌…"
+                )
+            except tk.TclError:
+                pass
+            try:
+                assist_cfg = normalize_assist(self.config.get("assist"))
+                assist_cfg["mob_only_boss"] = enabled
+                self.config["assist"] = assist_cfg
+                self._save_config_async()
+            except Exception:  # noqa: BLE001
+                pass
+            self.append_log(
+                "已发送：%s「只让 BOSS 打我」（只改客户端显示/配置）"
+                % ("开启" if enabled else "关闭")
+            )
             return
 
         if feature == "chest":
@@ -5114,7 +5238,7 @@ class AppUI:
         except Exception:  # noqa: BLE001
             data = {}
         if not isinstance(data, dict) or str(data.get("date") or "") != today:
-            return {"date": today, "gold": 0, "wood": 0,
+            return {"date": today, "gold": 0, "wood": 0, "meat": 0,
                     "hour_key": hour_key, "hour_gold": 0}
         try:
             gold = max(0, int(data.get("gold") or 0))
@@ -5124,13 +5248,17 @@ class AppUI:
             wood = max(0, int(data.get("wood") or 0))
         except (TypeError, ValueError):
             wood = 0
+        try:
+            meat = max(0, int(data.get("meat") or 0))
+        except (TypeError, ValueError):
+            meat = 0
         hour_gold = 0
         if str(data.get("hour_key") or "") == hour_key:
             try:
                 hour_gold = max(0, int(data.get("hour_gold") or 0))
             except (TypeError, ValueError):
                 hour_gold = 0
-        return {"date": today, "gold": gold, "wood": wood,
+        return {"date": today, "gold": gold, "wood": wood, "meat": meat,
                 "hour_key": hour_key, "hour_gold": hour_gold}
 
     def _save_fast_daily(self) -> None:
@@ -5154,7 +5282,8 @@ class AppUI:
             return "%.2f万" % (num / 10000.0)
         return str(num)
 
-    def _update_fast_rate(self, elapsed: float, wood_earned: int = 0) -> None:
+    def _update_fast_rate(self, elapsed: float, wood_earned: int = 0,
+                          meat_earned: int = 0) -> None:
         if elapsed < 10:
             try:
                 self.assist_fast_rate_var.set("效率：计算中…（至少跑 10 秒）")
@@ -5163,11 +5292,16 @@ class AppUI:
             return
         gold_rate = int(round(max(0, self._fast_gold_earned) * 3600.0 / elapsed))
         wood_rate = int(round(max(0, int(wood_earned or 0)) * 3600.0 / elapsed))
+        meat_rate = int(round(max(0, int(meat_earned or 0)) * 3600.0 / elapsed))
+        mode = self._fast_ui_mode()
+        if mode == "wood":
+            text = "效率：约 %d 木头/小时" % wood_rate
+        elif mode == "meat":
+            text = "效率：约 %d 肉块/小时" % meat_rate
+        else:
+            text = "效率：约 %s 金币/小时" % self._fmt_amount(gold_rate)
         try:
-            self.assist_fast_rate_var.set(
-                "效率：约 %s 金币/小时 · %d 木头/小时"
-                % (self._fmt_amount(gold_rate), wood_rate)
-            )
+            self.assist_fast_rate_var.set(text)
         except tk.TclError:
             pass
 
@@ -5180,29 +5314,58 @@ class AppUI:
         self._fast_elapsed = elapsed
         wood = int(getattr(self.instruction_runner, "fast_wood", 0) or 0)
         wood_earned = max(0, wood - int(self._fast_wood_base or 0))
-        self._update_fast_rate(self._fast_elapsed, wood_earned)
+        meat = int(getattr(self.instruction_runner, "fast_meat", 0) or 0)
+        meat_earned = max(0, meat - int(self._fast_meat_base or 0))
+        self._update_fast_rate(self._fast_elapsed, wood_earned, meat_earned)
         self._fast_rate_frozen = True
 
-    def _refresh_fast_daily_label(self) -> None:
+    def _refresh_fast_daily_label(self, mode: str = "") -> None:
         try:
             daily = getattr(self, "_fast_daily", {}) or {}
-            self.assist_fast_today_var.set(
-                "今日金币 +%s · 木头 +%s"
-                % (int(daily.get("gold") or 0), int(daily.get("wood") or 0))
-            )
+            mode = mode or self._fast_ui_mode()
+            if mode == "wood":
+                text = "今日木头 +%s" % int(daily.get("wood") or 0)
+            elif mode == "meat":
+                text = "今日肉块 +%s" % int(daily.get("meat") or 0)
+            else:
+                text = "今日金币 +%s" % int(daily.get("gold") or 0)
+            self.assist_fast_today_var.set(text)
         except (tk.TclError, TypeError, ValueError):
             pass
+
+    def _fast_ui_mode(self) -> str:
+        """当前界面上的极速快乐模式：gold / wood / meat。"""
+        if (getattr(self, "_fast_running", False)
+                or getattr(self, "_fast_resting", False)) and getattr(self, "_fast_mode", ""):
+            return str(self._fast_mode)
+        try:
+            label = self.assist_fast_mode_var.get()
+        except tk.TclError:
+            label = ""
+        if label == "刷木":
+            return "wood"
+        if label == "刷肉":
+            return "meat"
+        return "gold"
+
+    @staticmethod
+    def _fast_unit_name(mode: str) -> str:
+        return {"wood": "木头", "meat": "肉块"}.get(mode, "金币")
 
     def _fast_limit_cfg(self) -> Dict[str, Any]:
         """极速快乐的金币上限/定时配置：界面上的输入优先，其次配置文件。"""
         cap_enabled = True
         cap = 12000
         minutes = 0
+        shutdown_minutes = 0
+        start_delay_minutes = 0
         try:
             cfg = normalize_assist((getattr(self, "config", {}) or {}).get("assist"))
             cap_enabled = bool(cfg.get("fast_gold_cap_enabled", True))
             cap = int(cfg.get("fast_gold_cap") or 0)
             minutes = int(cfg.get("fast_timer_minutes") or 0)
+            shutdown_minutes = int(cfg.get("fast_shutdown_minutes") or 0)
+            start_delay_minutes = int(cfg.get("fast_start_delay_minutes") or 0)
         except Exception:  # noqa: BLE001
             pass
         var = getattr(self, "assist_fast_cap_on_var", None)
@@ -5226,10 +5389,30 @@ class AppUI:
                 minutes = hours * 60 + mins
             except (tk.TclError, TypeError, ValueError):
                 pass
+        svar = getattr(self, "assist_fast_shutdown_h_var", None)
+        smv = getattr(self, "assist_fast_shutdown_m_var", None)
+        if svar is not None and smv is not None:
+            try:
+                hours = int(float(str(svar.get()).strip() or 0))
+                mins = int(float(str(smv.get()).strip() or 0))
+                shutdown_minutes = hours * 60 + mins
+            except (tk.TclError, TypeError, ValueError):
+                pass
+        dsvar = getattr(self, "assist_fast_start_h_var", None)
+        dsmv = getattr(self, "assist_fast_start_m_var", None)
+        if dsvar is not None and dsmv is not None:
+            try:
+                hours = int(float(str(dsvar.get()).strip() or 0))
+                mins = int(float(str(dsmv.get()).strip() or 0))
+                start_delay_minutes = hours * 60 + mins
+            except (tk.TclError, TypeError, ValueError):
+                pass
         return {
             "cap_enabled": bool(cap_enabled),
             "cap": max(0, min(100000000, int(cap))),
             "timer_minutes": max(0, min(72 * 60, int(minutes))),
+            "shutdown_minutes": max(0, min(72 * 60, int(shutdown_minutes))),
+            "start_delay_minutes": max(0, min(72 * 60, int(start_delay_minutes))),
         }
 
     def _on_fast_limit_change(self) -> None:
@@ -5239,6 +5422,20 @@ class AppUI:
             self.assist_fast_cap_var.set(str(values["cap"]))
             self.assist_fast_timer_h_var.set(str(values["timer_minutes"] // 60))
             self.assist_fast_timer_m_var.set(str(values["timer_minutes"] % 60))
+            if getattr(self, "assist_fast_shutdown_h_var", None) is not None:
+                self.assist_fast_shutdown_h_var.set(
+                    str(values["shutdown_minutes"] // 60)
+                )
+                self.assist_fast_shutdown_m_var.set(
+                    str(values["shutdown_minutes"] % 60)
+                )
+            if getattr(self, "assist_fast_start_h_var", None) is not None:
+                self.assist_fast_start_h_var.set(
+                    str(values["start_delay_minutes"] // 60)
+                )
+                self.assist_fast_start_m_var.set(
+                    str(values["start_delay_minutes"] % 60)
+                )
         except tk.TclError:
             pass
         try:
@@ -5246,6 +5443,8 @@ class AppUI:
             assist["fast_gold_cap_enabled"] = bool(values["cap_enabled"])
             assist["fast_gold_cap"] = int(values["cap"])
             assist["fast_timer_minutes"] = int(values["timer_minutes"])
+            assist["fast_shutdown_minutes"] = int(values["shutdown_minutes"])
+            assist["fast_start_delay_minutes"] = int(values["start_delay_minutes"])
             self.config["assist"] = assist
             self._save_config_async()
         except Exception:  # noqa: BLE001
@@ -5271,26 +5470,79 @@ class AppUI:
         except Exception:  # noqa: BLE001
             return list(FAST_GOLD_MONSTERS)
 
+    def _fast_meat_route_text(self) -> str:
+        try:
+            cfg = normalize_assist((self.config or {}).get("assist"))
+            text = cfg.get("fast_meat_route")
+            return str(text or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _fast_meat_route_count(self) -> int:
+        count = 0
+        for raw in self._fast_meat_route_text().replace("，", ",").replace("、", ",").splitlines():
+            line = raw.strip()
+            if line and not line.startswith("#"):
+                count += 1
+        return count
+
     def _refresh_fast_monster_label(self) -> None:
         try:
-            names = self._fast_gold_selected()
-            self.assist_fast_monsters_var.set("刷金怪物：%d 只" % len(names))
+            mode = self.assist_fast_mode_var.get()
+            if mode == "刷肉":
+                self.assist_fast_monsters_var.set(
+                    "刷肉点位：%d 个" % self._fast_meat_route_count()
+                )
+            else:
+                names = self._fast_gold_selected()
+                self.assist_fast_monsters_var.set("刷金怪物：%d 只" % len(names))
         except tk.TclError:
             pass
 
     def _on_fast_mode_change(self) -> None:
-        gold = self.assist_fast_mode_var.get() != "刷木"
+        mode = self.assist_fast_mode_var.get()
+        gold = mode == "快乐刷金"
+        meat = mode == "刷肉"
         try:
-            self.assist_fast_monsters_btn.configure(
-                state=tk.NORMAL if gold else tk.DISABLED
-            )
+            btn = self.assist_fast_monsters_btn
+            label = getattr(self, "assist_fast_monsters_label", None)
+            if gold or meat:
+                btn.grid()
+                btn.configure(
+                    state=tk.NORMAL,
+                    text="刷肉路线" if meat else "选择怪物",
+                )
+                if label is not None:
+                    label.grid()
+            else:
+                btn.grid_remove()
+                if label is not None:
+                    label.grid_remove()
             if not gold:
                 self.assist_fast_monsters_frame.grid_remove()
+            cap_frame = getattr(self, "assist_fast_cap_frame", None)
+            if cap_frame is not None:
+                if gold:
+                    cap_frame.grid()
+                else:
+                    cap_frame.grid_remove()
+            if getattr(self, "assist_fast_gold_var", None) is not None:
+                self.assist_fast_gold_var.set(
+                    "本轮%s +0" % self._fast_unit_name(self._fast_ui_mode())
+                )
+                self.assist_fast_rate_var.set(
+                    "效率：-- %s/小时" % self._fast_unit_name(self._fast_ui_mode())
+                )
+            self._refresh_fast_daily_label()
         except tk.TclError:
             pass
+        self._refresh_fast_monster_label()
 
     def toggle_fast_monster_panel(self) -> None:
-        """展开/收起下面的怪物勾选框（不弹窗）。"""
+        """展开/收起怪物勾选框；刷肉模式打开路线编辑框。"""
+        if self.assist_fast_mode_var.get() == "刷肉":
+            self.open_fast_meat_route_dialog()
+            return
         try:
             frame = self.assist_fast_monsters_frame
             if frame.winfo_ismapped():
@@ -5317,8 +5569,140 @@ class AppUI:
             pass
         self._refresh_fast_monster_label()
 
+    def _close_fast_meat_dialog(self) -> None:
+        win = getattr(self, "_meat_route_win", None)
+        self._meat_route_win = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def open_fast_meat_route_dialog(self) -> None:
+        """刷肉路线：走到游戏里的刷新点，填怪物名，点「取当前坐标」记录。"""
+        existing = getattr(self, "_meat_route_win", None)
+        if existing is not None:
+            try:
+                existing.deiconify()
+                existing.lift()
+                return
+            except tk.TclError:
+                self._meat_route_win = None
+
+        win = tk.Toplevel(self.root)
+        self._meat_route_win = win
+        win.title("刷肉路线")
+        win.transient(self.root)
+        win.geometry("660x440")
+        win.protocol("WM_DELETE_WINDOW", self._close_fast_meat_dialog)
+
+        ttk.Label(
+            win,
+            text="走到游戏里的刷新点 → 点「获取当前坐标」。"
+                 "怪物名可以留空（留空就让英雄到点自己打）。",
+            foreground="#334155",
+        ).pack(anchor=tk.W, padx=10, pady=(10, 4))
+
+        body = ttk.Frame(win)
+        body.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+
+        left = ttk.LabelFrame(body, text="记录点位", padding=8)
+        left.pack(side=tk.LEFT, fill=tk.Y)
+        ttk.Label(left, text="怪物名（可留空）", foreground="#334155").pack(anchor=tk.W)
+        name_var = tk.StringVar()
+        name_entry = ttk.Entry(left, textvariable=name_var, width=18)
+        name_entry.pack(anchor=tk.W, pady=(2, 8))
+        ttk.Button(left, text="获取当前坐标 →", command=lambda: record_point()).pack(anchor=tk.W)
+        status_var = tk.StringVar(value="站到刷新点后点上面按钮")
+        ttk.Label(
+            left, textvariable=status_var, wraplength=170,
+            foreground="#475569", justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(8, 0))
+        ttk.Label(
+            left,
+            text="留空 = 只记坐标，英雄到点自己打；"
+                 "填名字 = 瞬移到点后清掉这只怪。",
+            wraplength=170, foreground="#64748b", justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(8, 0))
+
+        right = ttk.LabelFrame(body, text="刷肉路线（一行一个：怪物名,x,y 或 直接 x,y）", padding=6)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(10, 0))
+        text = tk.Text(right, height=14, width=30, wrap=tk.NONE)
+        tsb = ttk.Scrollbar(right, orient=tk.VERTICAL, command=text.yview)
+        text.configure(yscrollcommand=tsb.set)
+        text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        tsb.pack(side=tk.RIGHT, fill=tk.Y)
+        saved = self._fast_meat_route_text()
+        if saved:
+            text.insert("1.0", saved)
+
+        def record_point() -> None:
+            name = str(name_var.get() or "").strip()
+            if not self.assist.running:
+                try:
+                    self.start_assist()
+                except Exception:  # noqa: BLE001
+                    pass
+            pos = []
+            try:
+                pos = self.assist.player_pos() or []
+            except Exception:  # noqa: BLE001
+                pos = []
+            if not isinstance(pos, (list, tuple)) or len(pos) < 2:
+                status_var.set("读不到坐标：先连上游戏、进地图")
+                return
+            x = int(pos[0])
+            y = int(pos[1])
+            line = ("%s,%d,%d" % (name, x, y)) if name else ("%d,%d" % (x, y))
+            prefix = text.get("1.0", tk.END).strip()
+            text.delete("1.0", tk.END)
+            if prefix:
+                text.insert("1.0", prefix + "\n")
+            text.insert(tk.END, line)
+            status_var.set(("已记录：" if name else "已记录坐标：") + line)
+            try:
+                name_entry.focus_set()
+            except tk.TclError:
+                pass
+
+        def remove_last() -> None:
+            lines = [ln for ln in text.get("1.0", tk.END).strip().splitlines() if ln.strip()]
+            if not lines:
+                return
+            lines.pop()
+            text.delete("1.0", tk.END)
+            if lines:
+                text.insert("1.0", "\n".join(lines))
+            status_var.set("已删除最后一行")
+
+        def clear_route() -> None:
+            text.delete("1.0", tk.END)
+            status_var.set("路线已清空")
+
+        def save() -> None:
+            route = text.get("1.0", tk.END).strip()
+            try:
+                cfg = normalize_assist(self.config.get("assist"))
+                cfg["fast_meat_route"] = route
+                self.config["assist"] = cfg
+                self._save_config_async()
+            except Exception:  # noqa: BLE001
+                pass
+            self._refresh_fast_monster_label()
+            self._close_fast_meat_dialog()
+
+        buttons = ttk.Frame(win)
+        buttons.pack(fill=tk.X, padx=10, pady=(4, 10))
+        ttk.Button(buttons, text="删除最后一行", command=remove_last).pack(side=tk.LEFT)
+        ttk.Button(buttons, text="清空路线", command=clear_route).pack(side=tk.LEFT, padx=6)
+        ttk.Button(buttons, text="取消", command=self._close_fast_meat_dialog).pack(side=tk.RIGHT)
+        ttk.Button(buttons, text="保存", command=save).pack(side=tk.RIGHT, padx=6)
+
     def toggle_fast_farm(self) -> None:
-        """极速快乐：快乐刷金 / 刷木，循环跑并统计本轮金币和木头。"""
+        """极速快乐：快乐刷金 / 刷木 / 刷肉，循环跑并统计收益。"""
+        if getattr(self, "_fast_waiting", False):
+            self._cancel_fast_wait()
+            return
         if getattr(self, "_fast_running", False) or getattr(self, "_fast_resting", False):
             self._stop_fast_farm_hard("已停止")
             return
@@ -5330,9 +5714,19 @@ class AppUI:
         if self.instruction_runner.running:
             messagebox.showinfo("极速快乐", "运行指令正在跑，先停止再试")
             return
-        mode = "wood" if self.assist_fast_mode_var.get() == "刷木" else "gold"
+        mode_text = self.assist_fast_mode_var.get()
+        mode = "wood" if mode_text == "刷木" else "meat" if mode_text == "刷肉" else "gold"
         if mode == "wood":
             content = fast_wood_script()
+        elif mode == "meat":
+            content = fast_meat_script(self._fast_meat_route_text())
+            if not content:
+                messagebox.showinfo(
+                    "极速快乐",
+                    "刷肉路线还是空的。\n\n先点「刷肉路线」，走到游戏里的刷新点，"
+                    "填怪物名后点「取当前坐标」记录；也可以手填一行一个「怪物名,x,y」。",
+                )
+                return
         else:
             selected = self._fast_gold_selected()
             if not selected:
@@ -5345,6 +5739,10 @@ class AppUI:
             messagebox.showinfo(
                 "极速快乐", "没有找到刷金脚本，请先在「选择怪物」里勾选怪物"
             )
+            return
+        delay = int(self._fast_limit_cfg().get("start_delay_minutes") or 0)
+        if delay > 0:
+            self._begin_fast_wait(mode, content, delay)
             return
         if not self.assist.running:
             try:
@@ -5410,6 +5808,87 @@ class AppUI:
             return
         self.root.after(300, self._poll_fast_farm_ready)
 
+    def _begin_fast_wait(self, mode: str, content: str, minutes: int) -> None:
+        """定时开始：先不跑，等到点再启动。"""
+        self._fast_waiting = True
+        self._fast_start_at = time.time() + max(0, int(minutes)) * 60
+        self._fast_wait_mode = mode
+        self._fast_wait_content = content
+        self._fast_pending = None
+        try:
+            self.assist_fast_btn.configure(text="取消等待")
+            self.assist_fast_mode_box.configure(state=tk.DISABLED)
+        except tk.TclError:
+            pass
+        self.assist_fast_status.set("定时开始：%d 分钟后开始" % int(minutes))
+        self.append_log("极速快乐：已设定 %d 分钟后开始" % int(minutes))
+
+    def _cancel_fast_wait(self) -> None:
+        self._fast_waiting = False
+        self._fast_start_at = 0.0
+        self._fast_wait_mode = ""
+        self._fast_wait_content = ""
+        try:
+            self.assist_fast_btn.configure(text="开始")
+            self.assist_fast_mode_box.configure(state="readonly")
+        except tk.TclError:
+            pass
+        self.assist_fast_status.set("已取消定时开始")
+        self.append_log("极速快乐：已取消定时开始")
+
+    def _tick_fast_start(self) -> None:
+        if not getattr(self, "_fast_waiting", False):
+            return
+        now = time.time()
+        left = int(round(float(self._fast_start_at or 0) - now))
+        if left > 0:
+            hours = left // 3600
+            mins = (left % 3600) // 60
+            if hours > 0:
+                text = "定时开始：%d 小时 %d 分后开始" % (hours, mins)
+            else:
+                text = "定时开始：%d 分 %d 秒后开始" % (mins, left % 60)
+            try:
+                self.assist_fast_status.set(text)
+            except tk.TclError:
+                pass
+            return
+        mode = str(getattr(self, "_fast_wait_mode", "") or "gold")
+        content = str(getattr(self, "_fast_wait_content", "") or "")
+        self._fast_waiting = False
+        self._fast_start_at = 0.0
+        self._fast_wait_mode = ""
+        self._fast_wait_content = ""
+        try:
+            self.assist_fast_btn.configure(text="开始")
+            self.assist_fast_mode_box.configure(state="readonly")
+            # 定时开始是一次性的：触发后把延迟清零，下次点开始立即跑
+            self.assist_fast_start_h_var.set("0")
+            self.assist_fast_start_m_var.set("0")
+            self._on_fast_limit_change()
+        except tk.TclError:
+            pass
+        if not content:
+            self.assist_fast_status.set("定时开始失败：脚本为空")
+            return
+        if not self.assist.running:
+            try:
+                self.start_assist()
+            except Exception:  # noqa: BLE001
+                pass
+        build = self._fast_current_build()
+        if not build:
+            self._fast_pending = {
+                "mode": mode,
+                "content": content,
+                "until": time.monotonic() + 8.0,
+            }
+            self.assist_fast_status.set("定时开始：等待游戏页/版本识别…")
+            self.root.after(300, self._poll_fast_farm_ready)
+            return
+        self._start_fast_farm(mode, content, build)
+        self.append_log("极速快乐：定时开始已触发")
+
     def _start_fast_farm(self, mode: str, content: str, build: str,
                          auto: bool = False) -> None:
         if not auto:
@@ -5417,7 +5896,7 @@ class AppUI:
             daily = self._load_fast_daily()
             cap_cfg = self._fast_limit_cfg()
             cap = int(cap_cfg.get("cap") or 0)
-            if (cap_cfg.get("cap_enabled") and cap > 0
+            if (cap_cfg.get("cap_enabled") and cap > 0 and mode == "gold"
                     and int(daily.get("hour_gold") or 0) >= cap):
                 self._fast_daily = daily
                 self._fast_mode = mode
@@ -5434,17 +5913,26 @@ class AppUI:
                     getattr(self.instruction_runner, "fast_wood", 0) or 0
                 )
                 self._fast_wood_last = self._fast_wood_base
+                self._fast_meat_base = int(
+                    getattr(self.instruction_runner, "fast_meat", 0) or 0
+                )
+                self._fast_meat_last = self._fast_meat_base
                 self._fast_started_at = 0.0
                 self._fast_rate_frozen = False
                 minutes = int(cap_cfg.get("timer_minutes") or 0)
                 self._fast_stop_at = (
                     time.time() + minutes * 60 if minutes > 0 else 0.0
                 )
+                shutdown_minutes = int(cap_cfg.get("shutdown_minutes") or 0)
+                self._fast_shutdown_at = (
+                    time.time() + shutdown_minutes * 60
+                    if shutdown_minutes > 0 else 0.0
+                )
                 try:
                     self.assist_fast_btn.configure(text="停止")
                 except tk.TclError:
                     pass
-                self.assist_fast_gold_var.set("本轮金币 +0 · 木头 +0")
+                self.assist_fast_gold_var.set("本轮金币 +0")
                 self._refresh_fast_daily_label()
                 self._save_fast_daily()
                 left = max(0, int(round(self._fast_restart_at - time.time())))
@@ -5457,7 +5945,7 @@ class AppUI:
                 return
         try:
             self.instruction_runner.start(
-                "极速快乐·" + ("刷木" if mode == "wood" else "快乐刷金"),
+                "极速快乐·" + {"wood": "刷木", "meat": "刷肉"}.get(mode, "快乐刷金"),
                 content,
                 load_mapping(),
                 build=build,
@@ -5481,6 +5969,11 @@ class AppUI:
         self._fast_auto_at = time.monotonic() if auto else 0.0
         self._fast_started_at = time.monotonic()
         self._fast_rate_frozen = False
+        try:
+            if mode == "meat":
+                self.instruction_runner.reset_meat_watch()
+        except Exception:  # noqa: BLE001
+            pass
         if not auto:
             self._fast_elapsed = 0.0
             self._fast_gold_earned = 0
@@ -5491,11 +5984,20 @@ class AppUI:
                 self._fast_gold_last = None
             self._fast_wood_base = int(getattr(self.instruction_runner, "fast_wood", 0) or 0)
             self._fast_wood_last = self._fast_wood_base
+            self._fast_meat_base = int(getattr(self.instruction_runner, "fast_meat", 0) or 0)
+            self._fast_meat_last = self._fast_meat_base
             self._fast_daily = self._load_fast_daily()
             minutes = int(self._fast_limit_cfg().get("timer_minutes") or 0)
             self._fast_stop_at = time.time() + minutes * 60 if minutes > 0 else 0.0
+            shutdown_minutes = int(
+                self._fast_limit_cfg().get("shutdown_minutes") or 0
+            )
+            self._fast_shutdown_at = (
+                time.time() + shutdown_minutes * 60 if shutdown_minutes > 0 else 0.0
+            )
             self._refresh_fast_daily_label()
-            self.assist_fast_gold_var.set("本轮金币 +0 · 木头 +0")
+            unit = self._fast_unit_name(mode)
+            self.assist_fast_gold_var.set("本轮%s +0" % unit)
             if minutes > 0:
                 self.append_log("极速快乐：定时 %d 分钟后停止" % minutes)
         self.assist_fast_btn.configure(text="停止")
@@ -5506,12 +6008,13 @@ class AppUI:
         cap_cfg = self._fast_limit_cfg()
         cap = int(cap_cfg.get("cap") or 0)
         hour_gold = int((self._fast_daily or {}).get("hour_gold") or 0)
-        status = "运行中：" + ("刷木" if mode == "wood" else "快乐刷金")
-        if cap_cfg.get("cap_enabled") and cap > 0:
+        mode_label = {"wood": "刷木", "meat": "刷肉"}.get(mode, "快乐刷金")
+        status = "运行中：" + mode_label
+        if cap_cfg.get("cap_enabled") and cap > 0 and mode == "gold":
             status += " · 本小时 %s/%s 金币" % (self._fmt_amount(hour_gold),
                                               self._fmt_amount(cap))
         self.assist_fast_status.set(status)
-        self.append_log("已开始：极速快乐 · " + ("刷木" if mode == "wood" else "快乐刷金"))
+        self.append_log("已开始：极速快乐 · " + mode_label)
 
     def _enter_fast_rest(self, cap: int) -> None:
         """本小时金币封顶：停脚本，休息到下一个整点自动继续。"""
@@ -5585,6 +6088,124 @@ class AppUI:
         self._save_fast_daily()
         self.append_log("极速快乐：" + message)
 
+    def _tick_shutdown(self) -> None:
+        """每秒/每 tick 检查「定时关机」，并更新剩余时间提示。"""
+        now = time.time()
+        at = float(getattr(self, "_fast_shutdown_at", 0) or 0)
+        if at and now >= at:
+            self._fast_shutdown_at = 0.0
+            if getattr(self, "_fast_running", False) or getattr(self, "_fast_resting", False):
+                self._stop_fast_farm_hard("定时关机：已停止脚本")
+            self._schedule_shutdown()
+        at = float(getattr(self, "_fast_shutdown_at", 0) or 0)
+        if at:
+            left = max(0, int(round(at - now)))
+            hours = left // 3600
+            mins = (left % 3600) // 60
+            if hours > 0:
+                tip = "定时关机：%d 小时 %d 分后关机" % (hours, mins)
+            else:
+                tip = "定时关机：%d 分 %d 秒后关机" % (mins, left % 60)
+        elif getattr(self, "_shutdown_at", 0):
+            left = max(0, int(round(float(self._shutdown_at) - now)))
+            tip = "定时关机：已触发，%d 秒后关机（点「取消关机」可撤销）" % left
+            if left <= 0:
+                self._shutdown_at = 0.0
+        else:
+            tip = "定时关机：未设置"
+        try:
+            self.assist_fast_shutdown_tip.set(tip)
+        except tk.TclError:
+            pass
+
+    def _schedule_shutdown(self) -> None:
+        """定时到点后延迟 60 秒关机；期间可以点「取消关机」。"""
+        delay = 60
+        after_id = getattr(self, "_shutdown_after_id", None)
+        if after_id:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:  # noqa: BLE001
+                pass
+        self._shutdown_at = time.time() + delay
+        if os.name == "nt":
+            # Windows 直接交给系统倒计时：就算工具被关掉也会关机，取消用 shutdown /a
+            try:
+                subprocess.run(
+                    ["shutdown", "/s", "/t", str(delay)],
+                    capture_output=True, timeout=5,
+                    creationflags=0x08000000,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._shutdown_at = 0.0
+                self.append_log("自动关机安排失败：%s" % exc)
+                return
+        else:
+            self._shutdown_after_id = self.root.after(
+                int(delay * 1000), self._do_shutdown
+            )
+        self.assist_fast_status.set(
+            "定时关机：%d 秒后自动关机（点「取消关机」可撤销）" % delay
+        )
+        self.append_log("定时关机：%d 秒后自动关机，可点「取消关机」撤销" % delay)
+
+    def cancel_shutdown(self) -> None:
+        """取消待执行的自动关机（包括还没到点的定时关机）。"""
+        if (not getattr(self, "_shutdown_at", 0)
+                and not getattr(self, "_shutdown_after_id", None)
+                and not getattr(self, "_fast_shutdown_at", 0)):
+            try:
+                self.assist_fast_status.set("当前没有待执行的自动关机")
+                self.assist_fast_shutdown_tip.set("定时关机：未设置")
+            except tk.TclError:
+                pass
+            return
+        self._fast_shutdown_at = 0.0
+        after_id = getattr(self, "_shutdown_after_id", None)
+        if after_id:
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:  # noqa: BLE001
+                pass
+        self._shutdown_after_id = None
+        self._shutdown_at = 0.0
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["shutdown", "/a"], capture_output=True, timeout=5,
+                    creationflags=0x08000000,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.assist_fast_status.set("已取消定时关机")
+            self.assist_fast_shutdown_tip.set("定时关机：未设置")
+        except tk.TclError:
+            pass
+        self.append_log("已取消定时关机")
+
+    def _do_shutdown(self) -> None:
+        self._shutdown_after_id = None
+        self._shutdown_at = 0.0
+        try:
+            if os.name == "nt":
+                subprocess.Popen(
+                    ["shutdown", "/s", "/t", "0"],
+                    creationflags=0x08000000,
+                )
+            elif sys.platform == "darwin":
+                subprocess.Popen(
+                    ["osascript", "-e",
+                     'tell application "System Events" to shut down']
+                )
+            else:
+                self.append_log("当前系统不支持自动关机")
+                return
+        except Exception as exc:  # noqa: BLE001
+            self.append_log("自动关机失败：%s" % exc)
+            return
+        self.append_log("已执行自动关机")
+
     def _update_fast_farm_stats(self) -> None:
         resting = bool(getattr(self, "_fast_resting", False))
         if not getattr(self, "_fast_running", False) and not resting:
@@ -5600,7 +6221,7 @@ class AppUI:
         hour_key = time.strftime("%Y-%m-%d %H")
         if str((self._fast_daily or {}).get("date") or "") != today:
             self._fast_daily = {
-                "date": today, "gold": 0, "wood": 0,
+                "date": today, "gold": 0, "wood": 0, "meat": 0,
                 "hour_key": hour_key, "hour_gold": 0,
             }
         elif str((self._fast_daily or {}).get("hour_key") or "") != hour_key:
@@ -5638,7 +6259,13 @@ class AppUI:
                 self.assist_fast_mode_box.configure(state="readonly")
             except tk.TclError:
                 pass
-            self.assist_fast_status.set("已停止")
+            last_msg = str(getattr(self.instruction_runner, "last_message", "") or "")
+            last_ok = bool(getattr(self.instruction_runner, "last_ok", False))
+            if last_msg and not last_ok:
+                self.assist_fast_status.set("■ 极速快乐已停止：" + last_msg)
+                self.append_log("极速快乐：已停止：" + last_msg)
+            else:
+                self.assist_fast_status.set("已停止")
             self._save_fast_daily()
             return
         state = self.assist.state or {}
@@ -5666,26 +6293,43 @@ class AppUI:
             self._fast_daily["wood"] = int(self._fast_daily.get("wood") or 0) + add
             self._fast_wood_last = wood
         wood_earned = max(0, wood - int(self._fast_wood_base or 0))
+        if self._fast_mode == "meat":
+            try:
+                self.instruction_runner.drain_meat_drops()
+            except Exception:  # noqa: BLE001
+                pass
+        meat = int(getattr(self.instruction_runner, "fast_meat", 0) or 0)
+        if meat > int(getattr(self, "_fast_meat_last", 0) or 0):
+            add = meat - int(getattr(self, "_fast_meat_last", 0) or 0)
+            self._fast_daily["meat"] = int(self._fast_daily.get("meat") or 0) + add
+            self._fast_meat_last = meat
+        meat_earned = max(0, meat - int(getattr(self, "_fast_meat_base", 0) or 0))
+        mode = self._fast_ui_mode()
+        unit = self._fast_unit_name(mode)
+        current = {
+            "wood": wood_earned,
+            "meat": meat_earned,
+        }.get(mode, self._fast_gold_earned)
         self.assist_fast_gold_var.set(
-            "本轮金币 +%s · 木头 +%s"
-            % (self._fmt_amount(self._fast_gold_earned), wood_earned)
+            "本轮%s +%s" % (unit, self._fmt_amount(current))
         )
-        self._refresh_fast_daily_label()
+        self._refresh_fast_daily_label(mode)
         active = float(self._fast_elapsed or 0)
         if self._fast_started_at:
             active += max(0.0, time.monotonic() - float(self._fast_started_at))
-        self._update_fast_rate(active, wood_earned)
+        self._update_fast_rate(active, wood_earned, meat_earned)
         now_save = time.monotonic()
         if now_save - float(self._fast_save_at or 0) >= 5.0:
             self._fast_save_at = now_save
             self._save_fast_daily()
-        # 4) 每小时金币上限：到了就休息到下一个整点
+        # 4) 每小时金币上限：到了就休息到下一个整点（刷肉不看金币）
         cap_cfg = self._fast_limit_cfg()
         cap = int(cap_cfg.get("cap") or 0)
-        cap_on = bool(cap_cfg.get("cap_enabled")) and cap > 0
+        cap_on = (bool(cap_cfg.get("cap_enabled")) and cap > 0
+                  and self._fast_mode == "gold")
         hour_gold = int(self._fast_daily.get("hour_gold") or 0)
-        label = "刷木" if self._fast_mode == "wood" else "快乐刷金"
-        status = "运行中：%s" % label
+        mode_label = {"wood": "刷木", "meat": "刷肉"}.get(self._fast_mode, "快乐刷金")
+        status = "运行中：%s" % mode_label
         if cap_on:
             status += " · 本小时 %s/%s 金币" % (
                 self._fmt_amount(hour_gold), self._fmt_amount(cap)
@@ -5694,7 +6338,12 @@ class AppUI:
         if stop_at:
             left = max(0, int(round(stop_at - now_wall)))
             status += " · 定时剩 %d:%02d" % (left // 60, left % 60)
-        status += " · 今日 %s" % self._fmt_amount(self._fast_daily.get("gold") or 0)
+        if self._fast_mode == "wood":
+            status += " · 今日木头 %s" % self._fmt_amount(self._fast_daily.get("wood") or 0)
+        elif self._fast_mode == "meat":
+            status += " · 今日肉块 %s" % self._fmt_amount(self._fast_daily.get("meat") or 0)
+        else:
+            status += " · 今日金币 %s" % self._fmt_amount(self._fast_daily.get("gold") or 0)
         self.assist_fast_status.set(status)
         if cap_on and hour_gold >= cap:
             self._enter_fast_rest(cap)
@@ -5819,6 +6468,22 @@ class AppUI:
         )
         self.assist_fog_status.set(str(fog.get("reason") or ""))
 
+        mob_only = state.get("mobOnly") or {}
+        if time.monotonic() >= getattr(self, "_mob_only_toggle_pending", 0.0):
+            try:
+                self.assist_mob_only_var.set(bool(mob_only.get("enabled")))
+            except tk.TclError:
+                pass
+        self.assist_mob_only_status.set(
+            str(mob_only.get("reason") or "默认关闭；只改客户端显示和配置，不改伤害数值")
+        )
+        try:
+            self.assist_mob_only_check.configure(
+                state=tk.DISABLED if gap else tk.NORMAL
+            )
+        except tk.TclError:
+            pass
+
         green, green_gem, gold = self.assist.display_stats()
         red_mode = str((red or {}).get("mode") or "zz")
         if red_mode == "bk":
@@ -5835,7 +6500,15 @@ class AppUI:
         except Exception:  # noqa: BLE001
             pass
         try:
+            self._tick_fast_start()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             self._update_fast_farm_stats()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._tick_shutdown()
         except Exception:  # noqa: BLE001
             pass
         # 看门狗：连接线程万一意外退出，这里自动接上，界面不会一直卡在旧状态

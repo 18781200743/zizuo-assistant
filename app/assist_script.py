@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 233
+RUNTIME_VERSION = 235
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 233
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 233;
+  const VERSION = 235;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -160,6 +160,12 @@ RUNTIME_JS = r"""
     },
     // 解锁迷雾：把地图上的 mistLayer / mistShadowLayer 临时隐藏，换图后自动重新隐藏
     fog: { enabled: false, reason: '尚未开启', hidden: [] },
+    // 只让 BOSS 打我：小怪显示节点隐藏 + 小怪配置索敌改 0，BOSS 保持原样。
+    // 只碰客户端显示和配置表，不改场上单位属性、不改伤害数值。
+    mobOnly: {
+      enabled: false, reason: '尚未开启', hidden: [], vision: [],
+      zeroed: Object.create(null), mobs: 0, bosses: 0, lastBossCount: 0,
+    },
     // 实验：远程攻击。临时放大英雄攻击/视野半径，默认关闭，不持久化。
     longRange: { enabled: false, reason: '尚未开启', saved: [] },
     red: {
@@ -2364,6 +2370,275 @@ RUNTIME_JS = r"""
     }
   }
 
+  /* ------------------------------------------------------------------ *
+   * 只让 BOSS 打我：小怪隐身 + 小怪不索敌，BOSS 保留
+   *
+   * 只做两件事，都不改战斗数值：
+   *   1) 把非 BOSS 的显示节点 active 关掉（纯客户端表现，和游戏自己隐藏尸体同一层）；
+   *   2) 把非 BOSS 的怪物配置 MonsterAttribute 索敌半径改成 0（只改配置表，
+   *      不写场上活体属性、不改伤害包），进图新刷的小怪就不会主动发现你。
+   * BOSS 的显示和配置都不动；每次扫描都会重新确认，防止把小怪配置误当成 BOSS。
+   * ------------------------------------------------------------------ */
+
+  let mobOnlyHideAt = 0;
+  let mobOnlyVisionAt = 0;
+
+  function mobOnlyIsBoss(unit, u, matchers) {
+    try {
+      if (typeof unit.OSRU === 'function' && unit.OSRU()) return true;
+    } catch (_) { /* 旧版本没有这个字段就按映射判断 */ }
+    const tag = typeof unit[u.tag] === 'string' ? unit[u.tag] : '';
+    const point = unit[u.point] || {};
+    const text = (tag + ' ' + String(point.name || '') + ' ' + String(point.pointID || '')).toLowerCase();
+    let maxHp = null;
+    try { if (typeof unit.NXDX === 'function') maxHp = unit.NXDX(); } catch (_) { maxHp = null; }
+    return unitIsBoss(unit, u, matchers, text, unit[u.template], maxHp);
+  }
+
+  /** 地图视图里的单位表现对象（.node 是 Cocos 节点，模型字段按版本映射取）。 */
+  function mobOnlyViews(ctx) {
+    const scene = ctx.active;
+    const key = ctx.cfg.units;
+    if (!scene || !key) return [];
+    let list = scene[key];
+    if (!Array.isArray(list) && ctx.cfg.mapView) {
+      // f61cf：单位列表挂在场景地图视图 BECV.DPCR 上
+      const view = scene[ctx.cfg.mapView];
+      list = view && view[key];
+    }
+    return Array.isArray(list) ? list : [];
+  }
+
+  /** 视图对象里指向单位模型的字段：4758a 是 BSSG，00879/f61cf 是 GGZB。 */
+  function mobOnlyViewModel(view) {
+    if (!view) return null;
+    const build = mapping() || {};
+    const collect = build.collect || {};
+    const key = collect.battleActor || collect.unitEntity;
+    if (key && view[key]) return view[key];
+    return view.GGZB || view.YQWQ || null;
+  }
+
+  /** 当前地图活着的怪：配置编号分成「小怪」「BOSS」两桶。 */
+  function mobOnlyScan(ctx, matchers) {
+    const u = ctx.cfg.unit;
+    const mobIds = new Set();
+    const bossIds = new Set();
+    let mobs = 0;
+    let bosses = 0;
+    ctx.units[ctx.cfg.each](function (_index, unit) {
+      if (!unit) return false;
+      let monster = false;
+      try {
+        monster = typeof unit[u.monster] === 'function' && unit[u.monster]() === true;
+      } catch (_) { monster = false; }
+      if (!monster) return false;
+      let dead = false;
+      try {
+        dead = u.dead && typeof unit[u.dead] === 'function' ? !!unit[u.dead]() : false;
+      } catch (_) { dead = false; }
+      if (dead) return false;
+      const raw = unit[u.configId];
+      const id = raw === undefined || raw === null ? '' : String(raw);
+      if (mobOnlyIsBoss(unit, u, matchers)) {
+        bosses += 1;
+        if (id) bossIds.add(id);
+      } else {
+        mobs += 1;
+        if (id) mobIds.add(id);
+      }
+      return false;
+    });
+    return { mobIds, bossIds, mobs, bosses };
+  }
+
+  function mobOnlyHideView(view) {
+    const node = view && view.node;
+    if (!node || node.isValid === false) return false;
+    if (node.active === false) return true;
+    const hidden = state.mobOnly.hidden || (state.mobOnly.hidden = []);
+    for (const entry of hidden) {
+      if (entry && entry.node === node) return true;
+    }
+    hidden.push({ node, active: true });
+    try { node.active = false; } catch (_) { return false; }
+    return true;
+  }
+
+  function mobOnlyRestoreViews() {
+    const hidden = state.mobOnly.hidden || [];
+    for (const entry of hidden) {
+      try {
+        if (entry && entry.active && entry.node && entry.node.isValid !== false) {
+          entry.node.active = true;
+        }
+      } catch (_) { /* 节点已销毁就算了 */ }
+    }
+    state.mobOnly.hidden = [];
+  }
+
+  /** 单个节点恢复显示：同一条表现节点被回收成 BOSS/英雄时用。 */
+  function mobOnlyRestoreViewNode(node) {
+    const hidden = state.mobOnly.hidden || [];
+    for (let i = 0; i < hidden.length; i += 1) {
+      const entry = hidden[i];
+      if (!entry || entry.node !== node) continue;
+      try {
+        if (entry.active && node && node.isValid !== false) node.active = true;
+      } catch (_) { /* ignore */ }
+      hidden.splice(i, 1);
+      return true;
+    }
+    return false;
+  }
+
+  /** 还原小怪配置的索敌半径；还原失败的留到下一轮继续试。 */
+  function mobOnlyVisionRestore() {
+    const list = state.mobOnly.vision || [];
+    state.mobOnly.vision = [];
+    state.mobOnly.zeroed = Object.create(null);
+    if (!list.length) return;
+    // 已经被游戏自己写回去的项直接丢掉，别在关闭后每轮都重复还原
+    const live = [];
+    for (const entry of list) {
+      try {
+        if (entry.owner[entry.key] === entry.last) live.push(entry);
+      } catch (_) { /* 配置对象换了就算了 */ }
+    }
+    if (!live.length) return;
+    try {
+      state.mobOnly.vision = combatRestore(live);
+    } catch (_) {
+      state.mobOnly.vision = live;
+    }
+  }
+
+  /** 只给当前地图的小怪配置写索敌 0；BOSS 的配置（按编号）永远跳过。 */
+  function mobOnlyVisionApply(scan) {
+    const box = state.mobOnly;
+    let cfg = null;
+    let manager = null;
+    let world = null;
+    try {
+      cfg = combatConfig();
+      manager = combatManager(cfg);
+      world = combatWorld(cfg);
+    } catch (_) {
+      return { ok: false, applied: 0 };
+    }
+    const rows = manager[cfg.config.table](cfg.config.monsterTable);
+    if (!Array.isArray(rows)) return { ok: false, applied: 0 };
+
+    // 之前如果按小怪处理过、后来发现同编号是 BOSS：整组还原后按最新结果重来
+    let clash = false;
+    for (const id of scan.bossIds) {
+      if (box.zeroed[id]) { clash = true; break; }
+    }
+    if (clash) {
+      mobOnlyVisionRestore();
+    }
+
+    const list = box.vision;
+    const core = world[cfg.world.core];
+    let applied = 0;
+    for (const row of rows) {
+      if (!row) continue;
+      const raw = row[cfg.world.configId];
+      if (raw === undefined || raw === null) continue;
+      const id = String(raw);
+      if (!scan.mobIds.has(id) || scan.bossIds.has(id) || box.zeroed[id]) continue;
+      let written = 0;
+      if (combatWrite(list, row, cfg.config.vision, 0)) written += 1;
+      if (core && typeof core[cfg.world.monsterConfig] === 'function') {
+        let conf = null;
+        try { conf = core[cfg.world.monsterConfig](raw); } catch (_) { conf = null; }
+        if (conf && (conf[cfg.world.configId] === undefined || conf[cfg.world.configId] === raw)) {
+          if (combatWrite(list, conf, cfg.config.vision, 0)) written += 1;
+        }
+      }
+      if (written) {
+        box.zeroed[id] = 1;
+        applied += written;
+      }
+    }
+    return { ok: true, applied };
+  }
+
+  function mobOnlyStop(reason) {
+    state.mobOnly.enabled = false;
+    mobOnlyRestoreViews();
+    mobOnlyVisionRestore();
+    state.mobOnly.mobs = 0;
+    state.mobOnly.bosses = 0;
+    state.mobOnly.reason = reason || '已关闭';
+  }
+
+  function tickMobOnly() {
+    const box = state.mobOnly;
+    if (!box.enabled) {
+      if (box.hidden && box.hidden.length) mobOnlyRestoreViews();
+      if (box.vision && box.vision.length) mobOnlyVisionRestore();
+      return;
+    }
+    if (now() < mobOnlyHideAt) return;
+    mobOnlyHideAt = now() + 1000;
+
+    let ctx = null;
+    try { ctx = mapContext(); } catch (_) {
+      box.reason = '等待进入地图（小怪会在进图后隐藏）';
+      return;
+    }
+    if (!mapNormal(ctx)) {
+      box.reason = '等待进入普通地图…';
+      return;
+    }
+    const u = ctx.cfg.unit;
+    const matchers = bossMatchers(ctx.cfg);
+    let mobs = 0;
+    let bosses = 0;
+    for (const view of mobOnlyViews(ctx)) {
+      const model = mobOnlyViewModel(view);
+      if (!model) continue;
+      let monster = false;
+      try {
+        monster = typeof model[u.monster] === 'function' && model[u.monster]() === true;
+      } catch (_) { monster = false; }
+      if (!monster) {
+        mobOnlyRestoreViewNode(view.node);
+        continue;
+      }
+      let dead = false;
+      try {
+        dead = u.dead && typeof model[u.dead] === 'function' ? !!model[u.dead]() : false;
+      } catch (_) { dead = false; }
+      if (dead) continue;
+      if (mobOnlyIsBoss(model, u, matchers)) {
+        mobOnlyRestoreViewNode(view.node);
+        bosses += 1;
+        continue;
+      }
+      mobs += 1;
+      mobOnlyHideView(view);
+    }
+    box.mobs = mobs;
+    box.bosses = bosses;
+
+    // BOSS 数量一变就立刻重算配置：防止同编号的小怪配置被误当成 BOSS 继续压着
+    const scan = mobOnlyScan(ctx, matchers);
+    const bossChanged = scan.bosses !== box.lastBossCount;
+    box.lastBossCount = scan.bosses;
+    let info = null;
+    if (now() >= mobOnlyVisionAt || bossChanged) {
+      mobOnlyVisionAt = now() + 3000;
+      info = mobOnlyVisionApply(scan);
+    }
+    box.reason = '监控中：小怪隐身 ' + mobs + ' 只'
+      + (info
+        ? (info.ok ? '，小怪不索敌 ' + info.applied + ' 项' : '（不索敌不可用）')
+        : '')
+      + '，BOSS 保留 ' + bosses + ' 只';
+  }
+
   /* ---- 实验：远程攻击（只改客户端半径，服务端可能校验） ---- */
 
   function longRangeConfig() {
@@ -3034,7 +3309,34 @@ RUNTIME_JS = r"""
     };
     const keywords = collect(extra.bossKeywords || extra.boss_keywords, cfg.bossKeywords);
     const ids = collect(extra.bossIds || extra.boss_ids, cfg.bossIds);
-    return { keywords, ids };
+    let minHp = Number(extra.bossHpMin || extra.boss_hp_min || cfg.bossHpMin);
+    if (!Number.isFinite(minHp) || minHp <= 0) minHp = 500000;
+    return { keywords, ids, minHp };
+  }
+
+  /**
+   * 这只怪算不算 BOSS：
+   *   1) 名字 / 刷新点 / 模板里带关键字（真 BOSS 一般叫「XX（BOSS）」）；
+   *   2) 名字里没带 BOSS 的，用血量兜底：真 BOSS 血量远高于普通怪（默认 >= 50 万）。
+   * 配置里不要再放「领主/魔王/君主」——会把「骷髅领主」这类普通怪误判成 BOSS。
+   */
+  function unitIsBoss(unit, u, matchers, text, template, maxHp) {
+    try {
+      if (matchers.keywords.some(word => text.indexOf(String(word).toLowerCase()) >= 0)) {
+        return true;
+      }
+      if (matchers.ids.some(id => String(template) === String(id)
+          || text.indexOf(String(id).toLowerCase()) >= 0)) {
+        return true;
+      }
+      let hpMax = maxHp;
+      if (hpMax === undefined || hpMax === null) {
+        try { hpMax = typeof unit.NXDX === 'function' ? unit.NXDX() : null; } catch (_) { hpMax = null; }
+      }
+      hpMax = Number(hpMax);
+      if (Number.isFinite(hpMax) && hpMax >= (matchers.minHp || 500000)) return true;
+    } catch (_) { /* ignore */ }
+    return false;
   }
 
   /**
@@ -3059,13 +3361,12 @@ RUNTIME_JS = r"""
     const template = unit[u.template];
     const name = String(point.name || '');
     const text = (tag + ' ' + name + ' ' + String(point.pointID || '')).toLowerCase();
-    const keyword = matchers.keywords.some(word => text.indexOf(word.toLowerCase()) >= 0);
-    const idHit = matchers.ids.some(id => String(template) === id || text.indexOf(id.toLowerCase()) >= 0);
+    const isBoss = unitIsBoss(unit, u, matchers, text, template);
     const entity = unit[u.entity] !== undefined && unit[u.entity] !== null ? unit[u.entity] : unit[u.id];
     if (entity === undefined || entity === null) return null;
     let dead = false;
     try { dead = u.dead && typeof unit[u.dead] === 'function' ? !!unit[u.dead]() : false; } catch (_) { dead = false; }
-    return { kind: keyword || idHit ? 'boss' : 'mob', entity, name: name || tag, dead, unit };
+    return { kind: isBoss ? 'boss' : 'mob', entity, name: name || tag, dead, unit };
   }
 
   function mapDayRoll() {
@@ -3857,6 +4158,9 @@ RUNTIME_JS = r"""
     // 功能保留但默认关，要不要开由使用者自己决定。
     const cfg = combatConfig();
     const item = state.combat[name];
+    if (name === 'vision' && state.mobOnly.enabled) {
+      throw Error('请先关闭「只让 BOSS 打我」，再改视野');
+    }
     // 免伤只改伤害数值，不碰单位属性，可以和地图刷新一起开
     if (name !== 'shield' && (state.mob.enabled || state.boss.enabled)) {
       throw Error('请先关闭小怪和 BOSS 地图刷新，再修改战斗参数');
@@ -3934,7 +4238,8 @@ RUNTIME_JS = r"""
     // 战斗参数不依赖红包服务是否可用，只要有当前版本映射就能跑
     if (!mapping()) return;
     // 服务器校验弹窗：立刻还原视野等会被校验的参数，避免继续积累
-    if ((state.combat.vision.enabled || state.combat.damage.enabled || state.combat.cooldown.enabled)
+    if ((state.combat.vision.enabled || state.combat.damage.enabled
+      || state.combat.cooldown.enabled || state.mobOnly.enabled)
       && combatServerWarning()) {
       for (const name of ['vision', 'damage', 'cooldown']) {
         if (state.combat[name].enabled) {
@@ -3942,6 +4247,9 @@ RUNTIME_JS = r"""
           state.combat[name].enabled = false;
           state.combat[name].reason = '已自动关闭：服务器提示战斗数据不一致';
         }
+      }
+      if (state.mobOnly.enabled) {
+        try { mobOnlyStop('已自动关闭：服务器提示战斗数据不一致'); } catch (_) { /* ignore */ }
       }
     }
     if (now() < combatSyncAt) return;
@@ -4969,14 +5277,12 @@ RUNTIME_JS = r"""
       const lx = leader ? leader.ADUX : 0;
       const ly = leader ? leader.WUZI : 0;
       const matchers = bossMatchers(mapCfg);
-      const bossOf = (unit) => {
+      const bossOf = (unit, maxHp) => {
         const u = ctx.cfg.unit;
         const tag = typeof unit[u.tag] === 'string' ? unit[u.tag] : '';
         const point = unit[u.point] || {};
         const text = (tag + ' ' + String(point.name || '') + ' ' + String(point.pointID || '')).toLowerCase();
-        if (matchers.keywords.some(w => text.indexOf(String(w).toLowerCase()) >= 0)) return true;
-        const template = unit[u.template];
-        return matchers.ids.some(id => String(template) === String(id));
+        return unitIsBoss(unit, u, matchers, text, unit[u.template], maxHp);
       };
       const out = [];
       ctx.units[ctx.cfg.each](function (_index, unit) {
@@ -4994,7 +5300,7 @@ RUNTIME_JS = r"""
           y: Math.round(unit.WUZI),
           name: String(point.name || ''),
           cfg: unit[u.id],
-          boss: bossOf(unit),
+          boss: bossOf(unit, maxHp),
           d: Math.round(Math.hypot(unit.ADUX - lx, unit.WUZI - ly)),
           hp: Number.isFinite(hp) ? Math.round(hp) : null,
           maxHp: Number.isFinite(maxHp) ? Math.round(maxHp) : null,
@@ -6108,6 +6414,8 @@ RUNTIME_JS = r"""
     try { tickChest(); } catch (cause) { state.chest.reason = '宝箱异常：' + msgOf(cause); }
     // 解锁迷雾：地图换图后重新隐藏雾层
     try { tickFog(); } catch (_) { /* ignore */ }
+    // 只让 BOSS 打我：换图后重新隐藏小怪、补写小怪配置
+    try { tickMobOnly(); } catch (_) { /* ignore */ }
     // 实验远程攻击：换图/新英雄后重新放大半径
     try { tickLongRange(); } catch (_) { /* ignore */ }
     // 未登录时给手机登录页补上「微信扫码登录」入口
@@ -6226,6 +6534,14 @@ RUNTIME_JS = r"""
         enabled: state.fog.enabled,
         reason: state.fog.reason,
         hidden: state.fog.hidden ? state.fog.hidden.length : 0,
+      },
+      mobOnly: {
+        enabled: state.mobOnly.enabled,
+        reason: state.mobOnly.reason,
+        hidden: state.mobOnly.hidden ? state.mobOnly.hidden.length : 0,
+        vision: state.mobOnly.vision ? state.mobOnly.vision.length : 0,
+        mobs: state.mobOnly.mobs || 0,
+        bosses: state.mobOnly.bosses || 0,
       },
       longRange: {
         enabled: state.longRange.enabled,
@@ -6358,6 +6674,7 @@ RUNTIME_JS = r"""
       state.longRange.enabled = false;
       try { restoreLongRange(); } catch (_) { /* ignore */ }
       state.longRange.reason = '已关闭';
+      try { mobOnlyStop('已关闭'); } catch (_) { /* ignore */ }
       return { ok: true, message: '已全部关闭（战斗数值已恢复）' };
     }
 
@@ -6379,6 +6696,37 @@ RUNTIME_JS = r"""
       }
       restoreLongRange();
       return { ok: true, message: '远程攻击已关闭' };
+    }
+
+    if (feature === 'mobOnly') {
+      const enabled = !!value;
+      if (!enabled) {
+        mobOnlyStop('已关闭');
+        return { ok: true, message: '已关闭：小怪恢复显示和索敌' };
+      }
+      // 和「视野修改」互斥，避免两边抢同一个配置字段
+      if (state.combat.vision.enabled) {
+        try { stopCombat('vision'); } catch (_) { /* ignore */ }
+      }
+      if (state.mobOnly.enabled) {
+        try { tickMobOnly(); } catch (_) { /* ignore */ }
+        return { ok: true, message: '「只让 BOSS 打我」已在运行' };
+      }
+      state.mobOnly.enabled = true;
+      state.mobOnly.hidden = [];
+      state.mobOnly.vision = [];
+      state.mobOnly.zeroed = Object.create(null);
+      state.mobOnly.mobs = 0;
+      state.mobOnly.bosses = 0;
+      state.mobOnly.reason = '正在开启…';
+      mobOnlyHideAt = 0;
+      mobOnlyVisionAt = 0;
+      try { tickMobOnly(); } catch (_) { /* 进图后自动补上 */ }
+      return {
+        ok: true,
+        message: '已开启：小怪隐身+不索敌，BOSS 保持原样'
+          + (state.mobOnly.reason ? '（' + state.mobOnly.reason + '）' : ''),
+      };
     }
 
     if (feature === 'fog') {

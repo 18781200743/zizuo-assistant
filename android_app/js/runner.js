@@ -130,7 +130,7 @@
     "上": 0, "右上": 45, "右": 90, "右下": 135,
     "下": 180, "左下": 225, "左": 270, "左上": 315
   };
-  var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null, recordCoords: false, recordedCoords: [], result: "", fastWood: 0 };
+  var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null, recordCoords: false, recordedCoords: [], result: "", fastWood: 0, fastMeat: 0, meatSeen: 0, fastMeatTrack: false };
   var COLLECT_KEYWORDS = {
     "木材": ["木材", "木头", "木"],
     "矿石": ["蓝矿石", "红矿石", "矿石", "矿"],
@@ -666,7 +666,7 @@
   }
 
   function playerPos() {
-    var raw = evalJs("(function(){try{var m=window.__zzRun.MAPPING||{builds:{}};var builds=m.builds||{};var cur=m.current||Object.keys(builds)[0]||'';var b=builds[cur]||{};var mc=b.map||{};var w=window[mc.holder||'LNRV'];var v=w&&w[mc.scene||'WCPY'];var p=v&&v.ZSQK&&v.ZSQK.QFJJ();if(!p)return '';return JSON.stringify({x:Number(p.x),y:Number(p.y)})}catch(e){return ''}})()");
+    var raw = evalJs("(function(){try{var m=window.__zzRun.MAPPING||{builds:{}};var builds=m.builds||{};var cur=m.current||Object.keys(builds)[0]||'';var b=builds[cur]||{};var mc=b.map||{};var w=window[mc.holder||'LNRV'];var v=w&&w[mc.scene||'WCPY'];var ctrl=mc.playerCtrl||'ZSQK';var posFn=mc.playerPos||'QFJJ';var c=v&&v[ctrl];var p=c&&typeof c[posFn]==='function'?c[posFn]():null;if(!p)return '';return JSON.stringify({x:Number(p.x),y:Number(p.y)})}catch(e){return ''}})()");
     try { return JSON.parse(raw); } catch (e) { return null; }
   }
 
@@ -778,6 +778,7 @@
     var result = await waitCollectDone(keyword, since);
     if (result.ok) {
       if (keyword === "木材" || keyword === "木头" || keyword === "木") state.fastWood += 1;
+      if (keyword === "肉块" || keyword === "肉") state.fastMeat += 1;
       var names = [];
       (result.drops || []).slice(0, 4).forEach(function (drop) {
         if (!drop || !drop.name) return;
@@ -895,6 +896,7 @@
     try { window.__zzCollectConsumed = Date.now(); } catch (e) {}
     if (matched) {
       if (keyword === "木材" || keyword === "木头" || keyword === "木") state.fastWood += 1;
+      if (keyword === "肉块" || keyword === "肉") state.fastMeat += 1;
       var names = [];
       (matched.drops || []).slice(0, 4).forEach(function (drop) {
         if (!drop || !drop.name) return;
@@ -916,8 +918,12 @@
       var ct = b.collect || {};
       var holder = window[mc.holder || "LNRV"];
       var view = holder && holder[mc.scene || "WCPY"];
-      var player = view && view.ZSQK && typeof view.ZSQK.QFJJ === "function"
-        ? view.ZSQK.QFJJ() : null;
+      var pCtrl = mc.playerCtrl || "ZSQK";
+      var pPos = mc.playerPos || "QFJJ";
+      var unitPoint = (mc.unit && mc.unit.point) || "VIXF";
+      var unitPosFn = mc.unitPosMethod || "QFJJ";
+      var player = view && view[pCtrl] && typeof view[pCtrl][pPos] === "function"
+        ? view[pCtrl][pPos]() : null;
       var core = holder && holder[mc.core || "CYBM"];
       var mgr = core && typeof core[mc.manager || "IVCD"] === "function"
         ? core[mc.manager || "IVCD"]() : null;
@@ -984,7 +990,7 @@
         } catch (e) { isH = false; }
         if (isH) return false;
         var q = null;
-        try { q = u.QFJJ ? u.QFJJ() : null; } catch (e) { q = null; }
+        try { q = typeof u[unitPosFn] === "function" ? u[unitPosFn]() : null; } catch (e) { q = null; }
         if (!q || !isFinite(q.x) || !isFinite(q.y)) q = { x: Number(u.ADUX), y: Number(u.WUZI) };
         if (!q || !isFinite(q.x) || !isFinite(q.y)) return false;
         if (skipped(q.x, q.y)) return false;
@@ -992,7 +998,7 @@
           var bm = bosses[bi];
           if (Math.hypot(Number(bm.x) - q.x, Number(bm.y) - q.y) <= 500) return false;
         }
-        var name = String((u.VIXF && u.VIXF.name) || "");
+        var name = String((u[unitPoint] && u[unitPoint].name) || "");
         var names = [name].concat(dropNames(u));
         var ok = false;
         for (var w = 0; w < words.length; w += 1) {
@@ -1038,6 +1044,7 @@
       if (result.ok) {
         count += 1;
         state.fastWood += 1;
+        if (keyword === "肉块" || keyword === "肉") state.fastMeat += 1;
         state.text = "采到了：" + keyword + "（本轮 " + count + " 个）";
       }
     }
@@ -1068,6 +1075,32 @@
     );
     var n = parseInt(raw, 10);
     return isFinite(n) ? n : -1;
+  }
+
+  function drainMeat() {
+    if (!state.fastMeatTrack) return;
+    var events = window.__zzCollectLog || [];
+    var seen = Number(state.meatSeen || 0);
+    var newest = seen;
+    var added = 0;
+    for (var i = 0; i < events.length; i += 1) {
+      var ev = events[i];
+      if (!ev) continue;
+      var t = Number(ev.t) || 0;
+      if (t <= seen) continue;
+      if (t > newest) newest = t;
+      var drops = ev.drops || [];
+      for (var j = 0; j < drops.length; j += 1) {
+        var drop = drops[j];
+        if (!drop) continue;
+        var name = String(drop.name || "");
+        if (name.indexOf("肉") < 0) continue;
+        var count = Number(drop.count) || 1;
+        added += Math.max(1, count);
+      }
+    }
+    state.meatSeen = newest;
+    state.fastMeat += added;
   }
 
   async function cmdKill(args) {
@@ -1263,11 +1296,13 @@
   }
 
   function snapshot() {
+    try { drainMeat(); } catch (e) { /* ignore */ }
     return {
       running: state.running, step: state.step, total: state.total,
       text: state.text, error: state.error, name: state.name, slot: state.slot,
       recordedCoords: state.recordedCoords || [], result: state.result || "",
-      fastWood: state.fastWood || 0
+      fastWood: state.fastWood || 0,
+      fastMeat: state.fastMeat || 0
     };
   }
 
@@ -1298,7 +1333,12 @@
     state.collectWatchError = "";
     state.recordCoords = !!(payload && typeof payload === 'object' && payload.recordCoords);
     state.recordedCoords = [];
-    if (payload && typeof payload === "object" && payload.fast) state.fastWood = 0;
+    if (payload && typeof payload === "object" && payload.fast) {
+      state.fastWood = 0;
+      state.fastMeat = 0;
+      state.meatSeen = Date.now();
+      state.fastMeatTrack = !!payload.meat;
+    }
     try { installCollectWatch(); window.__zzCollectConsumed = Date.now(); } catch (e) {}
     state.done = (async function () {
       try {

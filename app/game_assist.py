@@ -31,6 +31,7 @@ _FEATURE_LABEL = {
     "boss": "BOSS 死亡等待",
     "chest": "自动宝箱",
     "fog": "解锁迷雾",
+    "mobOnly": "只让 BOSS 打我",
     "longRange": "实验远程攻击",
     "redPacket": "快速抢红包",
     "redConfig": "红包实现",
@@ -49,7 +50,7 @@ _COMBAT_KEYS = ("damage", "vision", "cooldown")
 # 以前把 _desired 全量重放，页面每次重载都会再闪一次/再飞一次，
 # 表现就是「人在走，但一直被拽回上一个闪现点」。
 _PERSISTENT_FEATURES = {
-    "mob", "boss", "chest", "fog", "redPacket", "redConfig",
+    "mob", "boss", "chest", "fog", "mobOnly", "redPacket", "redConfig",
     "revive",
     "damage", "shield", "vision", "cooldown",
 }
@@ -727,6 +728,19 @@ class GameAssist:
         self._optimistic(feature, float(seconds))
         self._safe_log(f"自测：已假装击杀{label}，{seconds:g} 秒后应重进地图")
         return {"ok": True, "id": text, "feature": feature}
+
+    def current_build(self) -> str:
+        """当前游戏版本（委托给 bridge；界面/坐标读取都会用到）。"""
+        try:
+            return str(self.bridge.current_build() or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _build_mapping(self) -> Dict[str, Any]:
+        try:
+            return self.bridge._build_mapping()
+        except Exception:  # noqa: BLE001
+            return {}
 
     def list_monsters(self) -> list:
         """读当前地图里活着的怪（名字/坐标/距离）。"""
