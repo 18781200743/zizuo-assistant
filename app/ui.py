@@ -24,19 +24,34 @@ except Exception:  # noqa: BLE001
 
 from .config_store import (
     load_config,
-    project_root,
     normalize_assist,
     save_config,
 )
 from .gacha_store import normalize_gacha
+from .instance import (
+    acquire_instance_lock,
+    current_instance,
+    data_root,
+    default_port,
+    default_stop_hotkey,
+    launch_new_instance,
+    log_event,
+    release_instance_lock,
+    saves_dir,
+    window_title,
+)
 from .game_window import (
-    GAME_WINDOW_TITLE,
     SIZE_PRESETS,
     open_game_window,
     terminate_game_window,
 )
 from .cdp_click import find_page_ws
 from .game_assist import GameAssist, load_mapping
+from .treasure_script import (
+    RUNTIME_JS as TREASURE_RUNTIME_JS,
+    load_routes as load_treasure_routes,
+    match_route as match_treasure_route,
+)
 from .instruction_library import (
     CATEGORY_ALL,
     FAST_GOLD_MONSTERS,
@@ -154,7 +169,18 @@ def _vision_mode(text: Any) -> int:
 class AppUI:
     def __init__(self) -> None:
         self.root = tk.Tk()
-        self.root.title("小太阳")
+        self._instance_lock = acquire_instance_lock()
+        if self._instance_lock is None:
+            number = current_instance()
+            messagebox.showwarning(
+                "实例已在运行",
+                f"实例 {number} 已经在运行。\n"
+                "需要多开请用首页「＋ 多开」，或双击 run2.bat / 运行 run.bat 2。",
+                parent=self.root,
+            )
+            self.root.destroy()
+            raise SystemExit(1)
+        self.root.title(window_title() if current_instance() == 1 else f"{window_title()} 助手")
         _w, _h = 480, 760
         try:
             _sw = self.root.winfo_screenwidth()
@@ -179,7 +205,7 @@ class AppUI:
         assist_cfg = normalize_assist(self.config.get("assist"))
         self.assist = GameAssist(
             self.append_log,
-            port=int(assist_cfg.get("cdp_port") or 9229),
+            port=int(assist_cfg.get("cdp_port") or default_port()),
         )
         self.assist.names = {
             "bossKeywords": assist_cfg.get("boss_keywords") or [],
@@ -535,7 +561,7 @@ class AppUI:
 
         # 窗口参数：变量始终创建（保存/读取要用），控件只在开发模式显示
         self.window_var = tk.StringVar(
-            value=self.config.get("target_window_title") or GAME_WINDOW_TITLE
+            value=self.config.get("target_window_title") or window_title()
         )
         self.width_var = tk.StringVar(value=str(self.config.get("game_width", 390)))
         self.height_var = tk.StringVar(value=str(self.config.get("game_height", 844)))
@@ -1157,8 +1183,11 @@ class AppUI:
             sx(52), sy(243), anchor="w", text="小太阳脚本",
             fill="#ffffff", font=(ui_font, 19, "bold"),
         )
+        subtitle = "小太阳脚本 · 电脑版"
+        if current_instance() > 1:
+            subtitle += f" · 多开实例 {current_instance()}"
         c.create_text(
-            sx(52), sy(332), anchor="w", text="小太阳脚本 · 电脑版",
+            sx(52), sy(332), anchor="w", text=subtitle,
             fill="#dbe3f5", font=(ui_font, 9),
         )
 
@@ -1186,6 +1215,31 @@ class AppUI:
             sx(84), sy(648), anchor="nw", text=self.home_status_var.get(),
             fill="#26303f", width=x1 - sx(130), font=(ui_font, 12), justify="left",
         )
+        instance_no = current_instance()
+        instance_port = int(getattr(self.assist.bridge, "port", default_port()))
+        stop_hotkey = str(
+            self.config.get("hotkey_stop") or default_stop_hotkey()
+        ).strip().upper()
+        c.create_text(
+            sx(84), sy(790), anchor="w",
+            text=f"实例 {instance_no} · 端口 {instance_port} · 停止热键 {stop_hotkey}",
+            fill=sub_txt, font=(ui_font, 9),
+        )
+
+        # 多开按钮（卡片右上角）
+        mx0, mx1 = sx(850), sx(1055)
+        my0, my1 = sy(545), sy(625)
+        c.create_polygon(
+            self._round_points(mx0, my0, mx1, my1, sx(16)),
+            fill="#eaf2ff", outline="#b9d4ff", tags=("home_multi",),
+        )
+        c.create_text(
+            (mx0 + mx1) / 2, (my0 + my1) / 2, text="＋ 多开",
+            fill="#1c4f9c", font=(ui_font, 10, "bold"), tags=("home_multi",),
+        )
+        c.tag_bind("home_multi", "<Button-1>", lambda _e: self.launch_new_instance_ui())
+        c.tag_bind("home_multi", "<Enter>", lambda _e: c.configure(cursor="hand2"))
+        c.tag_bind("home_multi", "<Leave>", lambda _e: c.configure(cursor=""))
 
         # 两个按钮
         by0, by1 = sy(925), sy(1000)
@@ -1296,10 +1350,11 @@ class AppUI:
             "1. 打开游戏窗口，用验证码登录",
             "2. 进入主界面后会自动连接",
             "3. 点「辅助工具」开启红包 / 复活 / 刷新 / 闪现",
+            "4. 需要多开点「＋ 多开」，新窗口登录另一个账号",
         ]
         for i, line in enumerate(lines):
             c.create_text(
-                sx(84), sy(1560 + i * 78), anchor="w", text=line,
+                sx(84), sy(1548 + i * 62), anchor="w", text=line,
                 fill="#dbe4f5", font=(ui_font, 10),
             )
 
@@ -1332,6 +1387,25 @@ class AppUI:
             w / 2, sy(2006), text="脚本版本 %s" % APP_VERSION,
             fill="#a9b8d4", font=(ui_font, 9),
         )
+
+    def launch_new_instance_ui(self) -> None:
+        """首页「＋ 多开」：启动下一个空闲实例的独立助手窗口。"""
+        if getattr(self, "_launching_multi", False):
+            return
+        self._launching_multi = True
+        try:
+            try:
+                number, _proc = launch_new_instance()
+            except Exception as exc:  # noqa: BLE001
+                self.append_log(f"多开失败：{exc}")
+                messagebox.showerror("多开失败", str(exc))
+                return
+            self.append_log(
+                f"已启动多开实例 {number}（端口 {default_port(number)}，"
+                f"窗口标题 {window_title(number)}）"
+            )
+        finally:
+            self._launching_multi = False
 
     def _show_about(self) -> None:
         messagebox.showinfo(
@@ -1764,29 +1838,10 @@ class AppUI:
         self.assist_chest_check.pack(side=tk.LEFT, padx=(14, 0))
         self.assist_chest_status = tk.StringVar(value="尚未开启")
 
-        # 小怪隐身 + 小怪配置索敌 0，BOSS 保持原样；只改客户端显示/配置，不改伤害数值
-        self._mob_only_toggle_pending = 0.0
-        self.assist_mob_only_var = tk.BooleanVar(value=False)
-        self.assist_mob_only_check = ttk.Checkbutton(
-            refresh, text="只让 BOSS 打我（小怪隐身+不索敌）",
-            variable=self.assist_mob_only_var,
-            command=lambda: self.toggle_assist("mobOnly"),
-        )
-        self.assist_mob_only_check.grid(
-            row=2, column=0, columnspan=2, sticky=tk.W, pady=(8, 0)
-        )
-        self.assist_mob_only_status = tk.StringVar(
-            value="默认关闭；只改客户端显示和配置，不改伤害数值"
-        )
-        ttk.Label(
-            refresh, textvariable=self.assist_mob_only_status,
-            foreground="#9fb0c9", wraplength=430, justify=tk.LEFT,
-        ).grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(2, 0))
-
         self.assist_gold_var = tk.StringVar(value="BOSS 金币 0")
         ttk.Label(
             refresh, textvariable=self.assist_gold_var, foreground="#fbbf24"
-        ).grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
+        ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
 
         # ---------- 红包 ----------
         free = ttk.LabelFrame(parent, text="红包", padding=6)
@@ -1855,6 +1910,7 @@ class AppUI:
             revive, text="清除卡图", width=9, command=self.clear_stuck
         )
         self.assist_clear_stuck_btn.grid(row=0, column=2, padx=(5, 0))
+        self._fog_toggle_pending = 0.0
         self.assist_fog_btn = ttk.Button(
             revive, text="解锁迷雾", width=9, command=self.toggle_fog,
         )
@@ -2317,6 +2373,7 @@ class AppUI:
         play_items = [
             ("fast", "极速快乐"),
             ("plank", "跳一跳"),
+            ("treasure", "找藏宝图"),
             ("camp", "百炼营地"),
             ("guild", "公会情报"),
         ]
@@ -2377,6 +2434,58 @@ class AppUI:
         self._plank_last = ""
         self._append_plank_log("跳一跳：进入秘境探宝后点「开始自动跳」。")
         self._play_panels["plank"] = plank
+
+        # ---- 找藏宝图 ----
+        treasure = ttk.LabelFrame(content, text="找藏宝图（读取线索找藏宝图）", padding=8)
+        self.treasure_status_var = tk.StringVar(
+            value="点「读取线索」查看背包藏宝图，点「开始找藏宝图」自动执行"
+        )
+        ttk.Label(
+            treasure, textvariable=self.treasure_status_var, foreground="#1a4d8f",
+            wraplength=440, justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 4))
+        ttk.Label(
+            treasure,
+            text="自动读取背包里的藏宝图线索和位置，匹配路线传送后开启、领取；"
+                 "需要游戏已进入主界面。",
+            foreground="#7a5b00", wraplength=440, justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 6))
+        treasure_btns = ttk.Frame(treasure)
+        treasure_btns.pack(fill=tk.X, pady=(0, 6))
+        self.treasure_read_btn = ttk.Button(
+            treasure_btns, text="读取线索", width=12,
+            command=self.read_treasure_clues,
+        )
+        self.treasure_read_btn.pack(side=tk.LEFT)
+        self.treasure_run_btn = ttk.Button(
+            treasure_btns, text="开始找藏宝图", width=14, style="Accent.TButton",
+            command=self.run_treasure_hunt,
+        )
+        self.treasure_run_btn.pack(side=tk.LEFT, padx=(6, 0))
+        self.treasure_stop_btn = ttk.Button(
+            treasure_btns, text="停止", width=8,
+            command=self.stop_treasure_hunt,
+        )
+        self.treasure_stop_btn.pack(side=tk.LEFT, padx=(6, 0))
+        treasure_log_frame = ttk.Frame(treasure)
+        treasure_log_frame.pack(fill=tk.BOTH, expand=True)
+        self.treasure_log_text = tk.Text(
+            treasure_log_frame, height=8, wrap=tk.WORD, state=tk.DISABLED,
+            font=("Microsoft YaHei UI", 9), background="#f8fafc",
+        )
+        treasure_sb = ttk.Scrollbar(
+            treasure_log_frame, orient=tk.VERTICAL, command=self.treasure_log_text.yview
+        )
+        self.treasure_log_text.configure(yscrollcommand=treasure_sb.set)
+        self.treasure_log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        treasure_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._treasure_running = False
+        self._treasure_stop = threading.Event()
+        self._treasure_events: "queue.Queue[tuple]" = queue.Queue()
+        self._treasure_runner = None
+        self._append_treasure_log("找藏宝图：先进入游戏主界面，再点「读取线索」或「开始找藏宝图」。")
+        self.root.after(200, self._treasure_tick)
+        self._play_panels["treasure"] = treasure
 
         # ---- 百炼营地（微信小程序官方接口） ----
         camp = ttk.LabelFrame(content, text="百炼营地", padding=8)
@@ -2716,6 +2825,249 @@ class AppUI:
             if not getattr(self, "_camp_loaded_once", False):
                 self._camp_loaded_once = True
                 self.root.after(150, self._camp_auto_refresh)
+
+    # ------------------------------------------------------------ 找藏宝图
+
+    def _treasure_emit(self, kind: str, value: Any = None) -> None:
+        try:
+            self._treasure_events.put((kind, value))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _append_treasure_log(self, text: str) -> None:
+        try:
+            self.treasure_log_text.configure(state=tk.NORMAL)
+            self.treasure_log_text.insert(tk.END, str(text) + "\n")
+            self.treasure_log_text.see(tk.END)
+            self.treasure_log_text.configure(state=tk.DISABLED)
+        except tk.TclError:
+            pass
+
+    def _treasure_tick(self) -> None:
+        try:
+            while True:
+                kind, value = self._treasure_events.get_nowait()
+                if kind == "log":
+                    self._append_treasure_log(str(value))
+                elif kind == "status":
+                    self.treasure_status_var.set(str(value))
+                elif kind == "done":
+                    self._treasure_running = False
+        except queue.Empty:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            running = bool(getattr(self, "_treasure_running", False))
+            self.treasure_run_btn.configure(text="正在查找…" if running else "开始找藏宝图")
+            self.treasure_run_btn.configure(state=tk.DISABLED if running else tk.NORMAL)
+            self.treasure_read_btn.configure(state=tk.DISABLED if running else tk.NORMAL)
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            self.root.after(200, self._treasure_tick)
+        except tk.TclError:
+            pass
+
+    def _treasure_prepare_bridge(self):
+        if not getattr(self.assist, "running", False):
+            self.assist.start()
+        bridge = getattr(self.assist, "bridge", None)
+        if bridge is None:
+            raise RuntimeError("还没连上游戏窗口")
+        # 等待游戏页加载并确认 build / 运行时
+        last = ""
+        for _ in range(50):
+            if self._treasure_stop.is_set():
+                raise RuntimeError("已停止")
+            installed = bridge.ensure_runtime(self.assist.names)
+            if installed == "ok" or installed == "installed":
+                break
+            if installed.startswith("fail:"):
+                raise RuntimeError(installed[5:])
+            last = installed
+            time.sleep(0.2)
+        else:
+            raise RuntimeError(last or "游戏页面尚未就绪")
+        build = self.assist.current_build()
+        if build and build != "65117":
+            raise RuntimeError(f"当前游戏版本 {build} 未适配找藏宝图（只适配 65117）")
+        ret = bridge.eval_js(TREASURE_RUNTIME_JS)
+        if str(ret) != "ok":
+            raise RuntimeError(f"找藏宝图脚本注入失败：{ret}")
+        return bridge, build
+
+    def read_treasure_clues(self) -> None:
+        if getattr(self, "_treasure_running", False):
+            return
+        self._treasure_stop.clear()
+        threading.Thread(target=self._treasure_read_worker, daemon=True).start()
+
+    def _treasure_read_worker(self) -> None:
+        self._treasure_running = True
+        try:
+            self._treasure_emit("status", "正在读取背包藏宝图线索…")
+            bridge, _build = self._treasure_prepare_bridge()
+            raw = bridge.eval_js("window.__zzTreasure.scan()")
+            data = json.loads(str(raw or "{}"))
+            if not data.get("ok"):
+                raise RuntimeError(str(data.get("error") or "读取失败"))
+            items = data.get("items") or []
+            if not items:
+                self._treasure_emit("log", "背包里没有可用的藏宝图。")
+                self._treasure_emit("status", "没有可用藏宝图")
+                return
+            self._treasure_emit("log", f"找到 {len(items)} 张可用藏宝图：")
+            for index, item in enumerate(items, 1):
+                status = ""
+                if item.get("completed"):
+                    status = "（任务已完成，可领取）"
+                elif item.get("taskStatus") is not None:
+                    status = f"（任务状态 {item.get('taskStatus')}）"
+                self._treasure_emit(
+                    "log",
+                    f"[{index}] {item.get('clue') or '(无线索)'}\n"
+                    f"     位置：{item.get('position') or '-'}{status} 实例：{item.get('instanceId')}",
+                )
+            self._treasure_emit("status", f"共 {len(items)} 张可用藏宝图")
+        except Exception as exc:  # noqa: BLE001
+            self._treasure_emit("log", f"读取线索失败：{exc}")
+            self._treasure_emit("status", "读取失败")
+        finally:
+            self._treasure_emit("done")
+
+    def run_treasure_hunt(self) -> None:
+        if getattr(self, "_treasure_running", False):
+            return
+        self._treasure_stop.clear()
+        self._treasure_running = True
+        threading.Thread(target=self._treasure_worker, daemon=True).start()
+
+    def stop_treasure_hunt(self) -> None:
+        self._treasure_stop.set()
+        runner = getattr(self, "_treasure_runner", None)
+        if runner is not None:
+            try:
+                runner.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        self._treasure_emit("status", "正在停止找藏宝图…")
+
+    def _treasure_worker(self) -> None:
+        try:
+            bridge, build = self._treasure_prepare_bridge()
+            raw = bridge.eval_js("window.__zzTreasure.scan()")
+            data = json.loads(str(raw or "{}"))
+            if not data.get("ok"):
+                raise RuntimeError(str(data.get("error") or "读取藏宝图失败"))
+            items = data.get("items") or []
+            if not items:
+                self._treasure_emit("log", "背包里没有可用的藏宝图。")
+                self._treasure_emit("status", "没有可用藏宝图")
+                return
+            routes = load_treasure_routes()
+            if not routes:
+                raise RuntimeError("没有藏宝图路线数据（app/treasure_routes.json）")
+            self._treasure_emit("status", f"共 {len(items)} 张藏宝图，开始查找…")
+            claimed = 0
+            for index, item in enumerate(items, 1):
+                if self._treasure_stop.is_set():
+                    break
+                clue = str(item.get("clue") or "")
+                instance_id = str(item.get("instanceId") or "")
+                self._treasure_emit("status", f"[{index}/{len(items)}] {clue or instance_id}")
+                route = match_treasure_route(routes, clue)
+                if route is None:
+                    self._treasure_emit(
+                        "log",
+                        f"[{index}/{len(items)}] 没有匹配到路线：{clue or '(无线索)'}，跳过",
+                    )
+                    continue
+                self._treasure_emit("log", f"[{index}/{len(items)}] 线索：{clue}")
+                self._treasure_emit("log", f"    匹配路线：{route.get('raw_keyword')}")
+                # 1) 执行路线（传送 / 移动 / 等待）
+                done = threading.Event()
+                outcome = {"ok": False, "msg": ""}
+
+                def _on_finished(ok: bool, msg: str) -> None:
+                    outcome["ok"] = ok
+                    outcome["msg"] = msg
+                    done.set()
+
+                runner = InstructionRunner(
+                    lambda: getattr(self.assist, "bridge", None),
+                    log=lambda msg: self._treasure_emit("log", str(msg)),
+                    on_finished=_on_finished,
+                )
+                self._treasure_runner = runner
+                try:
+                    runner.start(
+                        f"找藏宝图路线 {route.get('raw_keyword')}",
+                        route.get("content") or "",
+                        load_mapping(),
+                        build=build or None,
+                        slots={1: route.get("content") or ""},
+                        start_slot=1,
+                        silent_slot=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._treasure_emit("log", f"    路线启动失败：{exc}")
+                    continue
+                while not done.is_set() and not self._treasure_stop.is_set():
+                    time.sleep(0.1)
+                if done.is_set() and not outcome["ok"]:
+                    self._treasure_emit("log", f"    路线执行失败：{outcome['msg']}")
+                    continue
+                if self._treasure_stop.is_set():
+                    try:
+                        runner.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    break
+                # 2) 原生加载 / 开启 / 领取
+                self._treasure_emit("status", f"到达线索位置，正在开启藏宝图…")
+                ret = bridge.eval_js(
+                    "window.__zzTreasure.process(%s)" % json.dumps(instance_id)
+                )
+                if str(ret) != "ok":
+                    self._treasure_emit("log", f"    原生开启未启动：{ret}")
+                    continue
+                deadline = time.time() + 40.0
+                state = {}
+                while time.time() < deadline and not self._treasure_stop.is_set():
+                    try:
+                        state = json.loads(str(bridge.eval_js("window.__zzTreasure.status()") or "{}"))
+                    except Exception:  # noqa: BLE001
+                        state = {}
+                    if not state.get("busy") and state.get("phase") in ("done", "error"):
+                        break
+                    time.sleep(0.25)
+                if self._treasure_stop.is_set():
+                    break
+                if state.get("phase") == "error":
+                    self._treasure_emit("log", f"    开启/领取失败：{state.get('error') or '未知错误'}")
+                    continue
+                if state.get("phase") != "done":
+                    self._treasure_emit("log", "    开启/领取超时，请检查游戏界面")
+                    continue
+                result = state.get("result") or {}
+                if result.get("status") == "exhausted":
+                    self._treasure_emit("log", "    今日藏宝图次数已用完，停止。")
+                    break
+                if result.get("status") == "claimed":
+                    claimed += 1
+                    self._treasure_emit("log", f"    已领取：{clue}")
+            if not self._treasure_stop.is_set():
+                self._treasure_emit("status", f"找藏宝图完成，成功领取 {claimed} 张")
+                self._treasure_emit("log", f"找藏宝图完成，共领取 {claimed} 张。")
+            else:
+                self._treasure_emit("status", "已停止找藏宝图")
+        except Exception as exc:  # noqa: BLE001
+            self._treasure_emit("log", f"找藏宝图失败：{exc}")
+            self._treasure_emit("status", "执行失败")
+        finally:
+            self._treasure_runner = None
+            self._treasure_emit("done")
 
     # ------------------------------------------------------------ 跳一跳
 
@@ -4426,18 +4778,6 @@ class AppUI:
                     fog_status.set("正在恢复上次的解锁状态…")
             except Exception:  # noqa: BLE001
                 pass
-        if cfg.get("mob_only_boss"):
-            try:
-                self.assist.set_feature("mobOnly", True)
-                self._mob_only_toggle_pending = time.monotonic() + 1.5
-                mob_only_var = getattr(self, "assist_mob_only_var", None)
-                mob_only_status = getattr(self, "assist_mob_only_status", None)
-                if mob_only_var is not None:
-                    mob_only_var.set(True)
-                if mob_only_status is not None:
-                    mob_only_status.set("正在恢复上次的开启状态…")
-            except Exception:  # noqa: BLE001
-                pass
 
     def _auto_connect_assist(self) -> None:
         """界面一打开就连上（和参考工具一样，不需要「启动辅助」这一步）。"""
@@ -4467,7 +4807,7 @@ class AppUI:
         try:
             from .capture import find_window_hwnd
 
-            if find_window_hwnd(GAME_WINDOW_TITLE):
+            if find_window_hwnd(window_title()):
                 return
         except Exception:  # noqa: BLE001
             pass
@@ -4594,6 +4934,7 @@ class AppUI:
         except Exception as exc:  # noqa: BLE001
             self.assist_fog_status.set("失败：%s" % exc)
             return
+        self._fog_toggle_pending = time.monotonic() + 1.5
         self.assist_fog_btn.configure(text="恢复迷雾" if enabled else "解锁迷雾")
         self.assist_fog_status.set("正在解锁…" if enabled else "正在恢复…")
         try:
@@ -4672,46 +5013,6 @@ class AppUI:
                 self.append_log(
                     f"已发送：{'小怪' if feature == 'mob' else 'BOSS'} 死亡后等待 {seconds:g} 秒重进地图"
                 )
-            return
-
-        if feature == "mobOnly":
-            enabled = bool(self.assist_mob_only_var.get())
-            if enabled:
-                # 和「视野修改」互斥：先把手动视野关掉，避免两边抢同一个字段
-                vision_on = bool((((state.get("combat") or {}).get("vision")) or {}).get("enabled"))
-                if vision_on:
-                    try:
-                        self.assist.set_feature("vision", -1)
-                    except Exception:  # noqa: BLE001
-                        pass
-            try:
-                self.assist.set_feature("mobOnly", enabled)
-            except Exception as exc:  # noqa: BLE001
-                try:
-                    self.assist_mob_only_var.set(not enabled)
-                except tk.TclError:
-                    pass
-                self.assist_mob_only_status.set("失败：%s" % exc)
-                return
-            self._mob_only_toggle_pending = time.monotonic() + 1.5
-            try:
-                self.assist_mob_only_status.set(
-                    "正在开启：小怪隐身+不索敌，BOSS 保留…" if enabled
-                    else "正在关闭：小怪恢复显示和索敌…"
-                )
-            except tk.TclError:
-                pass
-            try:
-                assist_cfg = normalize_assist(self.config.get("assist"))
-                assist_cfg["mob_only_boss"] = enabled
-                self.config["assist"] = assist_cfg
-                self._save_config_async()
-            except Exception:  # noqa: BLE001
-                pass
-            self.append_log(
-                "已发送：%s「只让 BOSS 打我」（只改客户端显示/配置）"
-                % ("开启" if enabled else "关闭")
-            )
             return
 
         if feature == "chest":
@@ -5228,7 +5529,7 @@ class AppUI:
         self.append_log(f"已开始：闪现{label}（采集 {keyword}）")
 
     def _fast_daily_path(self):
-        return project_root() / "saves" / "fast_farm_stats.json"
+        return saves_dir() / "fast_farm_stats.json"
 
     def _load_fast_daily(self) -> Dict[str, Any]:
         today = time.strftime("%Y-%m-%d")
@@ -6463,26 +6764,11 @@ class AppUI:
             self.assist_revive_btn.configure(
                 text="关闭" if revive.get("enabled") else "快速复活"
             )
-        self.assist_fog_btn.configure(
-            text="恢复迷雾" if fog.get("enabled") else "解锁迷雾"
-        )
-        self.assist_fog_status.set(str(fog.get("reason") or ""))
-
-        mob_only = state.get("mobOnly") or {}
-        if time.monotonic() >= getattr(self, "_mob_only_toggle_pending", 0.0):
-            try:
-                self.assist_mob_only_var.set(bool(mob_only.get("enabled")))
-            except tk.TclError:
-                pass
-        self.assist_mob_only_status.set(
-            str(mob_only.get("reason") or "默认关闭；只改客户端显示和配置，不改伤害数值")
-        )
-        try:
-            self.assist_mob_only_check.configure(
-                state=tk.DISABLED if gap else tk.NORMAL
+        if time.monotonic() >= getattr(self, "_fog_toggle_pending", 0.0):
+            self.assist_fog_btn.configure(
+                text="恢复迷雾" if fog.get("enabled") else "解锁迷雾"
             )
-        except tk.TclError:
-            pass
+            self.assist_fog_status.set(str(fog.get("reason") or ""))
 
         green, green_gem, gold = self.assist.display_stats()
         red_mode = str((red or {}).get("mode") or "zz")
@@ -6713,14 +6999,15 @@ class AppUI:
         self.config["game_url"] = url
         self.config["game_width"] = width
         self.config["game_height"] = height
-        self.window_var.set(GAME_WINDOW_TITLE)
-        self.config["target_window_title"] = GAME_WINDOW_TITLE
+        self.window_var.set(window_title())
+        self.config["target_window_title"] = window_title()
 
         backend = str(self.config.get("game_window_backend") or "auto").strip().lower()
         if backend not in ("auto", "webview2", "edge", "chrome", "browser"):
             backend = "auto"
         launch_backend = "webview2" if backend == "auto" else backend
 
+        log_event("ui", f"点击打开游戏窗口 backend={launch_backend}")
         if self._game_proc is not None and self._game_proc.poll() is None:
             self.append_log("已有游戏窗口进程，正在重新打开…")
             terminate_game_window(self._game_proc)
@@ -6730,12 +7017,14 @@ class AppUI:
                 url=url, width=width, height=height,
                 browser=str(self.config.get("browser_path") or "").strip() or None,
                 backend=launch_backend,
-                port=int(getattr(self.assist.bridge, "port", 9229)),
+                port=int(getattr(self.assist.bridge, "port", default_port())),
             )
         except Exception as exc:  # noqa: BLE001
+            log_event("ui", f"打开游戏窗口失败：{exc}")
             messagebox.showerror("打开失败", f"无法打开游戏窗口：{exc}")
             return
 
+        log_event("ui", f"游戏窗口进程已启动 pid={self._game_proc.pid}")
         self._save_config_async()
         # 顺手把辅助运行时接上：进游戏后点开关就能用，不用再点「启动辅助」
         try:
@@ -6744,7 +7033,7 @@ class AppUI:
         except Exception:  # noqa: BLE001
             pass
         self.append_log(
-            f"已打开游戏窗 {width}x{height}，标题「{GAME_WINDOW_TITLE}」；"
+            f"已打开游戏窗 {width}x{height}，标题「{window_title()}」；"
             "平时可拖拽缩放；抽卡/存档运行时会恢复并锁定尺寸；"
             "已开启调试端口用于稳定点击"
         )
@@ -6755,24 +7044,27 @@ class AppUI:
             self.root.after(1200, lambda: self._watch_game_port(self._game_proc, 0, launch_backend))
 
     def _watch_game_port(self, proc, tries: int = 0, backend: str = "webview2") -> None:
-        """Win10 兼容：WebView2 没开 9229 时，自动切到 Edge/Chrome 窗口。"""
+        """Win10 兼容：WebView2 没开调试端口时，自动切到 Edge/Chrome 窗口。"""
         if proc is None or proc is not getattr(self, "_game_proc", None):
             return
         if proc.poll() is not None:
+            log_event("ui", f"游戏窗口进程已退出 pid={proc.pid} code={proc.poll()} tries={tries}")
             if backend == "webview2" and tries <= 3:
                 self._open_edge_fallback(proc)
             return
         try:
-            ready = bool(find_page_ws(int(getattr(self.assist.bridge, "port", 9229))))
+            ready = bool(find_page_ws(int(getattr(self.assist.bridge, "port", default_port()))))
         except Exception:  # noqa: BLE001
             ready = False
         if ready:
             if tries > 0:
+                log_event("ui", f"调试端口已就绪 tries={tries}")
                 self.append_log("游戏窗口调试端口已就绪")
             return
         if tries < 15:
             self.root.after(1000, lambda: self._watch_game_port(proc, tries + 1, backend))
             return
+        log_event("ui", f"调试端口等待超时 backend={backend} pid={proc.pid}")
         if backend != "webview2":
             self.append_log("兼容模式仍未连上调试端口：请检查防火墙，或关闭游戏窗重开")
             return
@@ -6780,6 +7072,7 @@ class AppUI:
 
     def _open_edge_fallback(self, proc) -> None:
         """WebView2 不可用时，用 Edge/Chrome 窗口打开同一游戏。"""
+        log_event("ui", f"触发 Edge 兼容模式，结束旧窗口 pid={getattr(proc, 'pid', '?')}")
         self.append_log("WebView2 没有开启调试端口（Win10 常见问题），自动切换 Edge 兼容模式…")
         try:
             width, height = self._read_game_size()
@@ -6792,7 +7085,7 @@ class AppUI:
                 url=url, width=width, height=height,
                 browser=str(self.config.get("browser_path") or "").strip() or None,
                 backend="edge",
-                port=int(getattr(self.assist.bridge, "port", 9229)),
+                port=int(getattr(self.assist.bridge, "port", default_port())),
             )
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror(
@@ -6848,7 +7141,8 @@ class AppUI:
     def _gacha_cdp(self) -> GachaCdp:
         obj = getattr(self, "_gacha_cdp_obj", None)
         if obj is None:
-            obj = GachaCdp()
+            port = int(getattr(self.assist.bridge, "port", default_port()))
+            obj = GachaCdp(port=port)
             self._gacha_cdp_obj = obj
         return obj
 
@@ -7229,7 +7523,7 @@ class AppUI:
             return
 
     def _lock_game_window(self, reason: str) -> None:
-        title = (self.window_var.get() or GAME_WINDOW_TITLE).strip()
+        title = (self.window_var.get() or window_title()).strip()
         try:
             width, height = self._read_game_size()
         except ValueError:
@@ -7246,7 +7540,7 @@ class AppUI:
         try:
             from .cdp_click import cdp_available
 
-            if cdp_available():
+            if cdp_available(int(getattr(self.assist.bridge, "port", default_port()))):
                 self.append_log("后台点击: CDP已就绪（不抢鼠标/前台，可拖走窗口）")
             else:
                 self.append_log(
@@ -7278,12 +7572,21 @@ class AppUI:
             self._hotkeys_bound = True
             self.append_log("当前系统不支持全局热键，用界面按钮操作即可")
             return
-        keyboard.add_hotkey("f9", on_stop)
+        hotkey = str(self.config.get("hotkey_stop") or default_stop_hotkey()).strip().lower()
+        if not hotkey:
+            hotkey = default_stop_hotkey()
+        keyboard.add_hotkey(hotkey, on_stop)
         self._hotkeys_bound = True
-        self.append_log("热键: F9 停止（含抽卡）")
-        self.append_log("抽卡结果: saves/gacha_result.json")
+        if current_instance() > 1:
+            self.append_log(
+                f"多开实例 {current_instance()}：端口 {default_port()}，"
+                f"配置/存档目录 {data_root()}"
+            )
+        self.append_log(f"热键: {hotkey.upper()} 停止（含抽卡）")
+        self.append_log(f"抽卡结果: {saves_dir() / 'gacha_result.json'}")
 
     def on_close(self) -> None:
+        log_event("ui", "助手窗口关闭")
         self._disable_click_teleport()
         try:
             save_config(self.config)  # 退出时同步落盘一次，保证最后的改动不丢
@@ -7295,6 +7598,10 @@ class AppUI:
             self.instruction_runner.stop()
             if getattr(self, "_plank_running", False):
                 self._stop_plank(quiet=True)
+            if getattr(self, "_treasure_stop", None) is not None:
+                self._treasure_stop.set()
+            if getattr(self, "_treasure_runner", None) is not None:
+                self._treasure_runner.stop()
             if not getattr(self, "_cmd_preset_loaded", False):
                 self._save_current_slot_into_memory()
             self._persist_slots()
@@ -7323,6 +7630,11 @@ class AppUI:
             keyboard.unhook_all_hotkeys()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            release_instance_lock(current_instance(), self._instance_lock)
+        except Exception:  # noqa: BLE001
+            pass
+        self._instance_lock = None
         self.root.destroy()
 
     @staticmethod

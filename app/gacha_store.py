@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 
+from .instance import saves_dir
+
 
 def project_root() -> Path:
     """与 config_store 一致：源码根目录 / 打包后 exe 旁。"""
@@ -63,9 +65,7 @@ def normalize_gacha(raw: Any) -> Dict[str, Any]:
 
 
 def gacha_result_path() -> Path:
-    path = project_root() / "saves"
-    path.mkdir(parents=True, exist_ok=True)
-    return path / "gacha_result.json"
+    return saves_dir() / "gacha_result.json"
 
 
 def load_gacha_results() -> List[Dict[str, Any]]:

@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from .assist_script import RUNTIME_JS, RUNTIME_VERSION
 from .cdp_click import DEFAULT_CDP_PORT, find_page_ws
 from .config_store import project_root
+from .instance import saves_dir
 
 POLL_SECONDS = 0.6
 CALL_TIMEOUT = 6.0
@@ -31,7 +32,6 @@ _FEATURE_LABEL = {
     "boss": "BOSS 死亡等待",
     "chest": "自动宝箱",
     "fog": "解锁迷雾",
-    "mobOnly": "只让 BOSS 打我",
     "longRange": "实验远程攻击",
     "redPacket": "快速抢红包",
     "redConfig": "红包实现",
@@ -50,16 +50,14 @@ _COMBAT_KEYS = ("damage", "vision", "cooldown")
 # 以前把 _desired 全量重放，页面每次重载都会再闪一次/再飞一次，
 # 表现就是「人在走，但一直被拽回上一个闪现点」。
 _PERSISTENT_FEATURES = {
-    "mob", "boss", "chest", "fog", "mobOnly", "redPacket", "redConfig",
+    "mob", "boss", "chest", "fog", "redPacket", "redConfig",
     "revive",
     "damage", "shield", "vision", "cooldown",
 }
 
 
 def stats_path() -> Path:
-    path = project_root() / "saves"
-    path.mkdir(parents=True, exist_ok=True)
-    return path / "assist_stats.json"
+    return saves_dir() / "assist_stats.json"
 
 
 def mapping_path() -> Path:
@@ -187,7 +185,7 @@ class AssistBridge:
             return False
         ws_url = find_page_ws(self.port)
         if not ws_url:
-            self.last_error = "未连上游戏窗口（9229 调试端口没响应）：点「重新连接」，或用「打开游戏窗口」重开一次；Win10 会自动尝试 Edge 兼容模式"
+            self.last_error = f"未连上游戏窗口（{self.port} 调试端口没响应）：点「重新连接」，或用「打开游戏窗口」重开一次；Win10 会自动尝试 Edge 兼容模式"
             return False
         try:
             ws = websocket.create_connection(ws_url, timeout=CALL_TIMEOUT)

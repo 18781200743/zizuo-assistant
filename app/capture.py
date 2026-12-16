@@ -69,18 +69,37 @@ def _client_region_from_hwnd(hwnd: int) -> Optional[Region]:
         return None
 
 
+def _title_matches(title: str, keyword: str) -> bool:
+    """按词边界匹配标题，避免「小太阳」误匹配多开窗口「小太阳2」。"""
+    title_l = title.lower()
+    keyword_l = keyword.lower()
+    start = 0
+    while True:
+        idx = title_l.find(keyword_l, start)
+        if idx < 0:
+            return False
+        end = idx + len(keyword_l)
+        before_ok = idx == 0 or not title_l[idx - 1].isalnum()
+        after_ok = end == len(title_l) or not title_l[end].isalnum()
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
 def find_window_hwnd(title_keyword: str) -> Optional[int]:
     _need_win32()
     if not title_keyword:
         return None
-    keyword = title_keyword.lower()
+    keyword = title_keyword.strip()
+    if not keyword:
+        return None
     hits: list[tuple[int, int]] = []
 
     def enum_handler(hwnd, _):
         if not win32gui.IsWindowVisible(hwnd):
             return
         title = win32gui.GetWindowText(hwnd)
-        if not title or keyword not in title.lower():
+        if not title or not _title_matches(title, keyword):
             return
         try:
             if "Tk" in win32gui.GetClassName(hwnd):

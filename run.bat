@@ -11,5 +11,5 @@ if not exist .venv\Scripts\python.exe (
 ) else (
   call .venv\Scripts\activate.bat
 )
-python main.py
+python main.py %*
 pause

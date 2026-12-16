@@ -130,7 +130,7 @@
     "上": 0, "右上": 45, "右": 90, "右下": 135,
     "下": 180, "左下": 225, "左": 270, "左上": 315
   };
-  var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null, recordCoords: false, recordedCoords: [], result: "", fastWood: 0, fastMeat: 0, meatSeen: 0, fastMeatTrack: false };
+  var state = { running: false, stop: false, step: 0, total: 0, text: "", error: "", name: "", slot: 1, done: null, recordCoords: false, recordedCoords: [], result: "", fastWood: 0, fastMeat: 0, meatSeen: 0, fastMeatTrack: false, fastGold: 0, fastHourGold: 0, fastHourKey: "", fastGoldLast: null, capEnabled: false, cap: 0, capReached: false, capTimer: null };
   var COLLECT_KEYWORDS = {
     "木材": ["木材", "木头", "木"],
     "矿石": ["蓝矿石", "红矿石", "矿石", "矿"],
@@ -673,6 +673,51 @@
   function assistSnapshot() {
     var raw = evalJs("(function(){try{var a=window.__zzAssist;return a&&a.snapshot?JSON.stringify(a.snapshot()):''}catch(e){return ''}})()");
     try { return JSON.parse(raw); } catch (e) { return null; }
+  }
+
+  function hourKeyNow() {
+    var d = new Date();
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate())
+      + " " + p(d.getHours());
+  }
+
+  /**
+   * 金币上限必须放在游戏页里跑：快刷时工具页被切到后台，
+   * 工具页的定时器可能被系统节流/暂停，靠它计数会漏掉上限。
+   */
+  function checkFastCap() {
+    if (!state.running || !state.capEnabled || !(state.cap > 0)) return;
+    var snap = assistSnapshot();
+    var gold = snap && snap.map ? Number(snap.map.gold) : NaN;
+    if (!isFinite(gold)) return;
+    var hk = hourKeyNow();
+    if (state.fastHourKey !== hk) {
+      state.fastHourKey = hk;
+      state.fastHourGold = 0;
+      state.fastGoldLast = null;
+    }
+    if (state.fastGoldLast === null || !isFinite(Number(state.fastGoldLast))) {
+      state.fastGoldLast = gold;
+      return;
+    }
+    if (gold > state.fastGoldLast) {
+      var gain = gold - state.fastGoldLast;
+      state.fastGold += gain;
+      state.fastHourGold += gain;
+    }
+    state.fastGoldLast = gold;
+    if (state.fastHourGold >= state.cap) {
+      state.capReached = true;
+      state.error = "CAP";
+      state.text = "本小时金币已达上限";
+      state.running = false;
+      state.stop = true;
+      if (state.capTimer) {
+        clearInterval(state.capTimer);
+        state.capTimer = null;
+      }
+    }
   }
 
   function assistMonsters() {
@@ -1302,13 +1347,18 @@
       text: state.text, error: state.error, name: state.name, slot: state.slot,
       recordedCoords: state.recordedCoords || [], result: state.result || "",
       fastWood: state.fastWood || 0,
-      fastMeat: state.fastMeat || 0
+      fastMeat: state.fastMeat || 0,
+      fastGold: state.fastGold || 0,
+      fastHourGold: state.fastHourGold || 0,
+      capReached: !!state.capReached,
+      cap: state.cap || 0
     };
   }
 
   function stop() {
     state.stop = true;
     state.running = false;
+    if (state.capTimer) { clearInterval(state.capTimer); state.capTimer = null; }
     try { evalJs("(function(){try{window.__zzCmd.up()}catch(e){}})()"); } catch (e) { /* ignore */ }
   }
 
@@ -1333,11 +1383,27 @@
     state.collectWatchError = "";
     state.recordCoords = !!(payload && typeof payload === 'object' && payload.recordCoords);
     state.recordedCoords = [];
+    if (state.capTimer) { clearInterval(state.capTimer); state.capTimer = null; }
+    state.capReached = false;
+    state.fastGold = 0;
+    state.fastGoldLast = null;
     if (payload && typeof payload === "object" && payload.fast) {
       state.fastWood = 0;
       state.fastMeat = 0;
       state.meatSeen = Date.now();
       state.fastMeatTrack = !!payload.meat;
+      state.capEnabled = !!payload.capEnabled;
+      state.cap = Number(payload.cap) || 0;
+      state.fastHourGold = Number(payload.hourGold) || 0;
+      state.fastHourKey = String(payload.hourKey || hourKeyNow());
+      if (state.capEnabled && state.cap > 0) {
+        state.capTimer = setInterval(checkFastCap, 1000);
+      }
+    } else {
+      state.capEnabled = false;
+      state.cap = 0;
+      state.fastHourGold = 0;
+      state.fastHourKey = hourKeyNow();
     }
     try { installCollectWatch(); window.__zzCollectConsumed = Date.now(); } catch (e) {}
     state.done = (async function () {
@@ -1393,6 +1459,11 @@
       }
     })();
     state.done.catch(function () {});
+    state.done.then(function () {
+      if (state.capTimer) { clearInterval(state.capTimer); state.capTimer = null; }
+    }, function () {
+      if (state.capTimer) { clearInterval(state.capTimer); state.capTimer = null; }
+    });
     return { ok: true, message: "已开始" };
   }
 

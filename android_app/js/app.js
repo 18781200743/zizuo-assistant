@@ -480,12 +480,6 @@
     setOn("fChest", chest.enabled, "开启");
     var chestStatusEl = $("chestStatus");
     if (chestStatusEl) chestStatusEl.textContent = chest.reason || "尚未开启";
-    var mobOnly = state.mobOnly || {};
-    setOn("fMobOnly", mobOnly.enabled, "开启");
-    var mobOnlyStatusEl = $("mobOnlyStatus");
-    if (mobOnlyStatusEl) {
-      mobOnlyStatusEl.textContent = mobOnly.reason || "默认关闭：小怪隐身+不索敌，BOSS 保留";
-    }
     var fog = state.fog || {};
     var fogBtn = $("fFog");
     if (fogBtn) {
@@ -1761,8 +1755,15 @@
     }
     var content = buildFastScript(mode);
     if (!content) { fastStatus("没有可运行的脚本"); return; }
-    var payload = { slots: { 1: content }, start: 1, fast: true, meat: mode === "meat" };
     var limit = loadFastLimit();
+    var runDaily = loadFastDaily();
+    var payload = {
+      slots: { 1: content }, start: 1, fast: true, meat: mode === "meat",
+      // 上限在游戏页里也要有：工具页切后台后定时器可能被系统暂停
+      capEnabled: limit.capEnabled, cap: limit.cap,
+      hourGold: Number(runDaily.hourGold) || 0,
+      hourKey: String(runDaily.hourKey || hourText())
+    };
     if (auto !== true) {
       var earlyDaily = loadFastDaily();
       if (mode === "gold" && limit.capEnabled && limit.cap > 0
@@ -1798,6 +1799,7 @@
     fastPollErrors = 0;
     if (auto === true) {
       fastActiveAt = Date.now();
+      fastDaily = runDaily;
       if (mode === "meat") { fastMeatBase = 0; fastMeatLast = 0; }
     } else {
       fastElapsed = 0;
@@ -1975,10 +1977,28 @@
         fastMeatLast = meat;
       }
       var meatEarned = Math.max(0, meat - fastMeatBase);
+      // 游戏页里的运行时也在记同一份金币；工具页被切后台时以它为准，避免漏计数
+      if (st.fastGold !== undefined) {
+        fastGoldEarned = Math.max(fastGoldEarned, Number(st.fastGold) || 0);
+      }
+      if (st.fastHourGold !== undefined) {
+        fastDaily.hourGold = Math.max(
+          Number(fastDaily.hourGold) || 0, Number(st.fastHourGold) || 0
+        );
+      }
       updateFastStats(fastGoldEarned, woodEarned, meatEarned);
       if (Date.now() - fastSaveAt >= 5000) {
         fastSaveAt = Date.now();
         saveFastDaily();
+      }
+      var limit = loadFastLimit();
+      if (st.capReached) {
+        fastDaily.hourGold = Math.max(
+          Number(fastDaily.hourGold) || 0, Number(st.fastHourGold) || 0, limit.cap
+        );
+        saveFastDaily();
+        enterFastRest(limit.cap);
+        return;
       }
       if (!st.running) {
         fastRunning = false;
@@ -1988,7 +2008,6 @@
         saveFastDaily();
         return;
       }
-      var limit = loadFastLimit();
       var modeLabel = fastMode === "meat" ? "刷肉" : fastMode === "wood" ? "刷木" : "快乐刷金";
       var statusText = "运行中：" + modeLabel;
       var capOn = fastMode === "gold" && limit.capEnabled && limit.cap > 0;
@@ -2935,21 +2954,6 @@
         fogBtn.classList.toggle("on", !on);
         fogBtn.textContent = on ? "解锁迷雾" : "恢复迷雾";
         flashRevive(on ? "迷雾已恢复" : "迷雾已解锁");
-      });
-    };
-    var mobOnlyBtn = $("fMobOnly");
-    if (mobOnlyBtn) mobOnlyBtn.onclick = function () {
-      withAccess("地图 / 红包", function () {
-        var on = !!(state && state.mobOnly && state.mobOnly.enabled);
-        var next = !on;
-        send("mobOnly", next);
-        setOn("fMobOnly", next, "开启");
-        var st = $("mobOnlyStatus");
-        if (st) {
-          st.textContent = next
-            ? "正在开启：小怪隐身+不索敌，BOSS 保留…"
-            : "正在关闭：小怪恢复显示和索敌…";
-        }
       });
     };
     $("btnListBack").onclick = function () { showPage("pageFunc"); };

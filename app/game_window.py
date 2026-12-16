@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import List, Optional
 
+from .instance import current_instance, log_event, saves_dir, set_current_instance, window_title
 from .platform_compat import IS_MAC, mac_chromium_candidates, mac_chromium_path
 
 GAME_WINDOW_TITLE = "小太阳"
@@ -88,6 +91,19 @@ DISMISS_OVERLAY_JS = r"""
   setInterval(sweep, 800);
   try {
     Object.defineProperty(navigator, 'standalone', { get: function () { return true; } });
+  } catch (e) {}
+})();
+"""
+
+# 防止游戏页面脚本意外调用 window.close() 把整个游戏窗关掉；正常关闭按钮不受影响。
+KEEP_OPEN_JS = r"""
+(function () {
+  if (window.__zzKeepOpenInstalled) return;
+  window.__zzKeepOpenInstalled = true;
+  try {
+    window.close = function () {
+      try { localStorage.setItem('zz_close_blocked', String(Date.now())); } catch (e) {}
+    };
   } catch (e) {}
 })();
 """
@@ -223,8 +239,13 @@ def _cleanup_stale_game_windows() -> None:
         text = raw.decode("utf-8", "ignore")
     except Exception:  # noqa: BLE001
         return
+    wanted = current_instance()
     for line in text.splitlines():
         if "app.game_window" not in line and "--game-window" not in line:
+            continue
+        match = re.search(r"--instance(?:=|\s+)(\d+)", line)
+        proc_instance = int(match.group(1)) if match else 1
+        if proc_instance != wanted:
             continue
         parts = [part.strip() for part in line.split(",")]
         pid = parts[-1] if parts else ""
@@ -281,6 +302,7 @@ def _apply_game_window_icon() -> None:
             import win32gui
         except Exception:  # noqa: BLE001
             return
+        title_keyword = window_title()
         deadline = time.time() + 15
         while time.time() < deadline:
             matched = []
@@ -290,7 +312,11 @@ def _apply_game_window_icon() -> None:
                     if not win32gui.IsWindowVisible(hwnd):
                         return
                     title = win32gui.GetWindowText(hwnd) or ""
-                    if not title.startswith(GAME_WINDOW_TITLE):
+                    if not (
+                        title == title_keyword
+                        or title.startswith(title_keyword + " ")
+                        or title.startswith(title_keyword + "[")
+                    ):
                         return
                     if "Tk" in win32gui.GetClassName(hwnd):
                         return
@@ -381,10 +407,8 @@ def _launch_windows_chromium(
             "如果已经装了，可以在 config.json 里把 browser_path 填成浏览器的 exe 路径。\n"
             "已检查：\n" + tried
         )
-    from .config_store import project_root
-
     name = "edge-profile" if "msedge" in Path(exe).name.lower() else "chrome-profile"
-    profile = project_root() / "saves" / name
+    profile = saves_dir() / name
     profile.mkdir(parents=True, exist_ok=True)
     _cleanup_profile_processes(Path(exe).name, str(profile))
     cmd = [
@@ -403,7 +427,7 @@ def _launch_windows_chromium(
         f"--user-agent={user_agent}",
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _keep_window_title(proc.pid, GAME_WINDOW_TITLE)
+    _keep_window_title(proc.pid, window_title())
     return proc
 
 
@@ -413,6 +437,7 @@ def terminate_game_window(proc: Optional[subprocess.Popen]) -> None:
         return
     if proc.poll() is not None:
         return
+    log_event("game_window", f"terminate_game_window pid={proc.pid}")
     try:
         subprocess.run(
             ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
@@ -429,9 +454,7 @@ def terminate_game_window(proc: Optional[subprocess.Popen]) -> None:
 
 def webview_storage_dir() -> Path:
     """持久化 WebView2 用户数据（Cookie/登录态），类似参考脚本的 config/web。"""
-    from .config_store import project_root
-
-    path = project_root() / "saves" / "webview"
+    path = saves_dir() / "webview"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -445,12 +468,12 @@ def _run_window(
     port: int = 9229,
 ) -> None:
     if IS_MAC:
-        _launch_mac_chromium(url, width, height, user_agent)
+        _launch_mac_chromium(url, width, height, user_agent, port=port)
         return
 
     backend = (backend or "webview2").strip().lower()
     if backend in ("edge", "chrome", "browser"):
-        _launch_windows_chromium(url, width, height, user_agent)
+        _launch_windows_chromium(url, width, height, user_agent, port=port)
         return
 
     import os
@@ -491,6 +514,10 @@ def _run_window(
     width = max(280, int(width))
     height = max(400, int(height))
     storage = str(webview_storage_dir())
+    log_event(
+        "game_window",
+        f"打开游戏窗口 pid={os.getpid()} port={port} title={window_title()} storage={storage}",
+    )
     # 先杀掉上次残留的游戏窗（只关助手、不关游戏窗时常见），
     # 再清 WebView2 子进程并等 9229 释放，避免新窗口卡在旧页面/端口冲突。
     _cleanup_stale_game_windows()
@@ -498,7 +525,7 @@ def _run_window(
     _wait_port_free(port, 4.0)
 
     window = webview.create_window(
-        f"{GAME_WINDOW_TITLE} [{width}x{height}]",
+        f"{window_title()} [{width}x{height}]",
         url=url,
         width=width,
         height=height,
@@ -510,13 +537,22 @@ def _run_window(
     def _refresh_title():
         try:
             w, h = window.get_size()
-            window.set_title(f"{GAME_WINDOW_TITLE} [{w}x{h}]")
+            window.set_title(f"{window_title()} [{w}x{h}]")
         except Exception:  # noqa: BLE001
             pass
 
     def _on_loaded():
         _refresh_title()
         _apply_game_window_icon()
+        try:
+            page_url = window.evaluate_js("location.href")
+        except Exception:  # noqa: BLE001
+            page_url = ""
+        log_event("game_window", f"页面加载完成 title={window_title()} url={page_url}")
+        try:
+            window.evaluate_js(KEEP_OPEN_JS)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             window.evaluate_js(DISMISS_OVERLAY_JS)
         except Exception:  # noqa: BLE001
@@ -526,8 +562,34 @@ def _run_window(
         except Exception:  # noqa: BLE001
             pass
 
+    def _on_closing(*_args):
+        page_url = ""
+        try:
+            page_url = window.evaluate_js(
+                "(function(){try{return location.href+' | close_blocked='+"
+                "(localStorage.getItem('zz_close_blocked')||'');}catch(e){return '';}})()"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        stack = "".join(traceback.format_stack(limit=8))
+        log_event(
+            "game_window",
+            f"closing 事件 title={window_title()} url={page_url}\n{stack}",
+        )
+
+    def _on_closed(*_args):
+        log_event("game_window", f"closed 事件 title={window_title()}")
+
     try:
         window.events.loaded += _on_loaded
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        window.events.closing += _on_closing
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        window.events.closed += _on_closed
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -558,6 +620,7 @@ def _run_window(
     for kwargs in attempts:
         try:
             webview.start(**{k: v for k, v in kwargs.items() if v is not None})
+            log_event("game_window", "webview.start 已返回（窗口关闭）")
             return
         except TypeError as exc:
             last_err = exc
@@ -567,9 +630,14 @@ def _run_window(
 
 
 def _launch_mac_chromium(
-    url: str, width: int, height: int, user_agent: str, browser: Optional[str] = None
+    url: str,
+    width: int,
+    height: int,
+    user_agent: str,
+    browser: Optional[str] = None,
+    port: int = 9229,
 ) -> subprocess.Popen:
-    """macOS：没有 WebView2，直接开 Chrome/Edge 的独立窗口 + 9229 调试端口。"""
+    """macOS：没有 WebView2，直接开 Chrome/Edge 的独立窗口 + 对应调试端口。"""
     exe = (browser or "").strip() or mac_chromium_path()
     if not exe or not Path(exe).exists():
         tried = "\n".join("- " + item for item in mac_chromium_candidates()[:6])
@@ -579,13 +647,11 @@ def _launch_mac_chromium(
             "如果已经装了，可以在 config.json 里把 browser_path 填成浏览器的可执行文件路径。\n"
             "已检查：\n" + tried
         )
-    from .config_store import project_root
-
-    profile = project_root() / "saves" / "chrome-profile"
+    profile = saves_dir() / "chrome-profile"
     profile.mkdir(parents=True, exist_ok=True)
     cmd = [
         exe,
-        "--remote-debugging-port=9229",
+        f"--remote-debugging-port={int(port)}",
         "--remote-allow-origins=*",
         f"--user-data-dir={profile}",
         f"--app={url}",
@@ -616,7 +682,7 @@ def open_game_window(
     if backend not in ("auto", "webview2", "edge", "chrome", "browser"):
         backend = "webview2"
     if IS_MAC:
-        return _launch_mac_chromium(url, width, height, ua, browser)
+        return _launch_mac_chromium(url, width, height, ua, browser, port)
     if backend in ("edge", "chrome", "browser"):
         return _launch_windows_chromium(url, width, height, ua, browser, port)
     from .config_store import project_root
@@ -639,6 +705,8 @@ def open_game_window(
             backend,
             "--port",
             str(int(port)),
+            "--instance",
+            str(current_instance()),
         ]
     else:
         cmd = [
@@ -657,6 +725,8 @@ def open_game_window(
             backend,
             "--port",
             str(int(port)),
+            "--instance",
+            str(current_instance()),
         ]
     return subprocess.Popen(cmd, cwd=str(root))
 
@@ -669,8 +739,15 @@ def main() -> None:
     parser.add_argument("--ua", default=MOBILE_UA)
     parser.add_argument("--backend", default="webview2")
     parser.add_argument("--port", type=int, default=9229)
+    parser.add_argument("--instance", type=int, default=None)
     args = parser.parse_args()
-    _run_window(args.url, args.width, args.height, args.ua, args.backend, args.port)
+    if args.instance is not None:
+        set_current_instance(args.instance)
+    try:
+        _run_window(args.url, args.width, args.height, args.ua, args.backend, args.port)
+    except BaseException:
+        log_event("game_window", "游戏窗口异常退出：\n" + traceback.format_exc())
+        raise
 
 
 if __name__ == "__main__":

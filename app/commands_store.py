@@ -10,16 +10,14 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .config_store import project_root
+from .instance import saves_dir
 from .instruction_library import format_content, script_title
 
 SLOT_COUNT = 10
 
 
 def slots_path() -> Path:
-    path = project_root() / "saves" / "commands_slots.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    return saves_dir() / "commands_slots.json"
 
 
 def empty_slot() -> Dict[str, Any]:

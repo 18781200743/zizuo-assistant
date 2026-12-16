@@ -40,6 +40,7 @@ pyinstaller --noconfirm --clean --windowed \
   --add-data "app/instructions.json:app" \
   --add-data "app/commands_presets.json:app" \
   --add-data "app/automation_config.json:app" \
+  --add-data "app/treasure_routes.json:app" \
   --add-data "app/assets:app/assets" \
   main.py
 

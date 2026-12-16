@@ -18,7 +18,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .config_store import FAST_GOLD_MONSTERS, project_root
+from .config_store import FAST_GOLD_MONSTERS
+from .instance import saves_dir
 
 # 指令分类「全部」用 0 表示
 CATEGORY_ALL = 0
@@ -55,16 +56,12 @@ def load_sync_presets() -> List[Dict[str, Any]]:
 
 
 def _user_library_path() -> Path:
-    path = project_root() / "saves" / "instructions_user.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    return saves_dir() / "instructions_user.json"
 
 
 def _overrides_path() -> Path:
     """内置指令的修改记录（内置库在打包后的 _internal 里，直接改会被下次更新覆盖）。"""
-    path = project_root() / "saves" / "instructions_overrides.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    return saves_dir() / "instructions_overrides.json"
 
 
 def _read_json(path: Path, default: Any) -> Any:

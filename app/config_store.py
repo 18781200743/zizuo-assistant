@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .gacha_store import DEFAULT_GACHA, normalize_gacha
+from .instance import (
+    base_root,
+    current_instance,
+    data_root,
+    default_port,
+    default_stop_hotkey,
+    saves_dir,
+    window_title,
+)
 
 
 # 极速快乐·快乐刷金 可选怪物（和 instruction_library.FAST_GOLD_ROUTE 对应）
@@ -51,8 +62,6 @@ DEFAULT_ASSIST: Dict[str, Any] = {
     "chest_enabled": False,
     # 解锁迷雾：隐藏当前地图的雾层（客户端显示，不改服务器数据）
     "fog_enabled": False,
-    # 只让 BOSS 打我：小怪隐身 + 小怪配置索敌改 0，BOSS 保持原样（只改客户端显示/配置）
-    "mob_only_boss": False,
     # 开关状态：重启工具后自动恢复（以前重启就变「已关闭」）
     "mob_enabled": False,
     "boss_enabled": False,
@@ -120,7 +129,7 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
                 continue
             item = value[key]
             if key in ("mob_enabled", "boss_enabled", "revive_enabled", "chest_enabled",
-                       "fog_enabled", "mob_only_boss", "fast_gold_cap_enabled",
+                       "fog_enabled", "fast_gold_cap_enabled",
                        "fast_timer_shutdown"):
                 data[key] = bool(item)
             elif key in ("mob_seconds", "boss_seconds"):
@@ -244,29 +253,60 @@ def project_root() -> Path:
     macOS 的 .app 放在 /Applications 下是不可写的，配置改放到
     ~/Library/Application Support/Zizuo助手。
     """
-    import sys
-
-    if getattr(sys, "frozen", False):
-        if sys.platform == "darwin":
-            base = Path.home() / "Library" / "Application Support" / "Zizuo助手"
-            base.mkdir(parents=True, exist_ok=True)
-            return base
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent
+    return base_root()
 
 
 def config_path() -> Path:
-    return project_root() / "config.json"
+    return data_root() / "config.json"
 
 
+def _seed_instance_config() -> None:
+    """首次启动多开实例：从实例 1 复制配置/自定义脚本，并分配独立端口标题热键。"""
+    number = current_instance()
+    if number <= 1:
+        return
+    source = base_root() / "config.json"
+    raw: Any = None
+    if source.exists():
+        try:
+            loaded = json.loads(source.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = copy.deepcopy(loaded)
+        except (OSError, ValueError):
+            raw = None
+    if raw is None:
+        raw = copy.deepcopy(DEFAULT_CONFIG)
+    assist = raw.get("assist")
+    if not isinstance(assist, dict):
+        assist = {}
+    assist["cdp_port"] = default_port(number)
+    raw["assist"] = assist
+    raw["target_window_title"] = window_title(number)
+    raw["hotkey_stop"] = default_stop_hotkey(number)
+    save_config(raw)
 
+    # 首次创建实例时把自定义运行命令/指令也复制一份，方便直接用；
+    # 浏览器登录态/存档不复制（第二个账号需要单独登录）。
+    src_saves = base_root() / "saves"
+    dst_saves = saves_dir(number)
+    for name in ("commands_slots.json", "instructions_user.json", "instructions_overrides.json"):
+        src = src_saves / name
+        dst = dst_saves / name
+        if src.exists() and not dst.exists():
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                pass
 
 
 def load_config() -> Dict[str, Any]:
     path = config_path()
     if not path.exists():
-        save_config(DEFAULT_CONFIG.copy())
-        return DEFAULT_CONFIG.copy()
+        if current_instance() > 1:
+            _seed_instance_config()
+        if not path.exists():
+            save_config(DEFAULT_CONFIG.copy())
+            return DEFAULT_CONFIG.copy()
     data = json.loads(path.read_text(encoding="utf-8"))
     merged = DEFAULT_CONFIG.copy()
     merged.update(data)
@@ -275,6 +315,9 @@ def load_config() -> Dict[str, Any]:
         "Zizuo游戏窗", "Zizuo游戏窗口",
     ):
         merged["target_window_title"] = "小太阳"
+    if current_instance() > 1:
+        # 多开实例固定用各自的窗口标题，避免按标题找错窗口
+        merged["target_window_title"] = window_title()
     if not isinstance(merged.get("tasks"), list):
         merged["tasks"] = []
     try:
@@ -284,6 +327,11 @@ def load_config() -> Dict[str, Any]:
     merged["selected_slot"] = max(1, min(10, slot))
     merged["gacha"] = normalize_gacha(merged.get("gacha"))
     merged["assist"] = normalize_assist(merged.get("assist"))
+    raw_assist = data.get("assist") if isinstance(data, dict) else None
+    if current_instance() > 1 and not (
+        isinstance(raw_assist, dict) and "cdp_port" in raw_assist
+    ):
+        merged["assist"]["cdp_port"] = default_port()
     return merged
 
 

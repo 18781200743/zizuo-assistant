@@ -144,6 +144,7 @@ def make_portable_zip() -> Path:
         "app",
         "main.py",
         "run.bat",
+        "run2.bat",
         "requirements.txt",
         "README.md",
         "分享给别人.txt",
@@ -231,6 +232,8 @@ def make_exe() -> Path | None:
         f"{ROOT / 'app' / 'commands_presets.json'};app",
         "--add-data",
         f"{ROOT / 'app' / 'automation_config.json'};app",
+        "--add-data",
+        f"{ROOT / 'app' / 'treasure_routes.json'};app",
         # 首页头图等界面素材
         "--add-data",
         f"{ROOT / 'app' / 'assets'};app/assets",
