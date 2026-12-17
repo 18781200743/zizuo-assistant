@@ -524,6 +524,14 @@
     .monster-list .meta { font-size: 12px; color: #94a3b8; margin-top: 2px; }
     .monster-list .stats { font-size: 11px; color: #9fd0ff; margin-top: 2px; line-height: 1.5; }
 
+    /* 藏宝图日志 */
+    .treasure-log {
+      margin-top: 8px; max-height: 200px; overflow-y: auto;
+      font-size: 12px; line-height: 1.5; color: #b9b3d6;
+      white-space: pre-wrap; word-break: break-all;
+    }
+    body.day .treasure-log { color: #475569; }
+
     /* 内容太长时正常纵向滚动 */
     body { overflow-y: auto; }
   </style>
@@ -746,6 +754,7 @@
       <div class="grid feature-grid">
         <button class="btn feature-btn" id="playPlank">跳一跳</button>
         <button class="btn feature-btn" id="playFast">极速快乐</button>
+        <button class="btn feature-btn" id="playTreasure">藏宝图</button>
       </div>
 
       <div class="feature-panel" id="plankPanel">
@@ -794,6 +803,17 @@
         <div class="fast-stat" id="fastRate">效率：-- 金币/小时</div>
         <div class="info" id="fastStatus">未开始</div>
       </div>
+
+      <div class="feature-panel" id="treasurePanel">
+        <div class="info" id="treasureStatus">先进游戏主界面，再点「读取线索」或「开始找藏宝图」</div>
+        <div class="row">
+          <button class="btn" id="treasureRead">读取线索</button>
+          <button class="btn" id="treasureRun">开始找藏宝图</button>
+          <button class="btn danger" id="treasureStop">停止</button>
+        </div>
+        <div class="treasure-log" id="treasureLog"></div>
+        <div class="note">按背包里的线索自动匹配路线，传送到位置后调用游戏原生接口开启并领取。</div>
+      </div>
     </div>
 
     <div class="info" id="info"></div>
@@ -817,6 +837,7 @@
   <script src="js/instructions.js"></script>
   <script src="js/sync_presets.js"></script>
   <script src="js/gacha.js"></script>
+  <script src="js/treasure.js"></script>
   <script src="js/app.js"></script>
   <script>
     (function () {

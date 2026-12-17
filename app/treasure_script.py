@@ -21,6 +21,19 @@ RUNTIME_JS = r"""
   function msg(e) { return String((e && e.message) || e || '未知错误'); }
   function sleep(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
   function text(v) { return v == null ? '' : String(v); }
+  // 游戏的藏宝图任务表是 Map，键是数字（1、2…），界面传过来的是字符串 "1"，
+  // Map.get("1") 查不到 - 所以所有接口统一用数字优先的键。
+  function idKey(instanceId) {
+    var n = Number(instanceId);
+    return Number.isFinite(n) && n > 0 ? n : instanceId;
+  }
+  function taskOf(model, instanceId) {
+    var task = null;
+    try { task = model.ZWHN(idKey(instanceId)); } catch (e) { task = null; }
+    if (!task) { try { task = model.ZWHN(instanceId); } catch (e) { task = null; } }
+    if (!task) { try { task = model.ZWHN(text(instanceId)); } catch (e) { task = null; } }
+    return task || null;
+  }
   function plain(v) {
     return text(v).replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
   }
@@ -97,7 +110,7 @@ RUNTIME_JS = r"""
       var unitId = 0;
       try { unitId = Number(it.JOIV || it.EDIX || 0); } catch (e) {}
       var task = null;
-      try { task = s.treasure.CBAF.ZWHN(instanceId); } catch (e) { task = null; }
+      try { task = taskOf(s.treasure.CBAF, instanceId); } catch (e) { task = null; }
       var status = null, completed = false;
       if (task) {
         try { status = Number(task.EUGA); } catch (e) {}
@@ -163,7 +176,7 @@ RUNTIME_JS = r"""
     while (true) {
       var s = services();
       var task = null;
-      try { task = s.treasure.CBAF.ZWHN(instanceId); } catch (e) { task = null; }
+      try { task = taskOf(s.treasure.CBAF, instanceId); } catch (e) { task = null; }
       if (task && predicate(task)) return task;
       if (Date.now() >= deadline) {
         var st = task ? task.EUGA : '未加载';
@@ -190,7 +203,7 @@ RUNTIME_JS = r"""
     var model = svc.CBAF;
     if (!model || typeof model.ZWHN !== 'function') throw Error('藏宝图任务模型未就绪');
     var identity = await waitMapReady(10000);
-    var task = model.ZWHN(instanceId);
+    var task = taskOf(model, instanceId);
     if (!task) {
       var unitId = findUnitId(instanceId);
       if (!(unitId > 0)) throw Error('读不到藏宝图单位编号，实例 ' + instanceId);
@@ -205,7 +218,7 @@ RUNTIME_JS = r"""
       var status = Number(task.EUGA);
       if (status === 1) {
         if (typeof svc.SUKB !== 'function') throw Error('当前版本缺少开启藏宝图第一步接口');
-        var a = await svc.SUKB(task.DQJA, instanceId);
+        var a = await svc.SUKB(task.DQJA, idKey(instanceId));
         if (a !== true) throw Error('游戏未确认开启藏宝图第一步');
         task = await waitTask(
           instanceId,
@@ -215,7 +228,7 @@ RUNTIME_JS = r"""
       }
       if (!task.OMOQ()) {
         if (typeof svc.FAJN !== 'function') throw Error('当前版本缺少开启藏宝图第二步接口');
-        var b = await svc.FAJN(task.DQJA, instanceId);
+        var b = await svc.FAJN(task.DQJA, idKey(instanceId));
         if (b !== true) throw Error('游戏未确认开启藏宝图第二步');
         task = await waitTask(instanceId, function (t) { return t.OMOQ() === true; }, 10000, '完成藏宝图');
       }
@@ -223,7 +236,7 @@ RUNTIME_JS = r"""
     if (!task.OMOQ()) throw Error('藏宝图任务尚未完成，无法领取');
     try { if (model.GQJS() === true) return { status: 'exhausted' }; } catch (e) {}
     if (typeof svc.OIQN !== 'function') throw Error('当前版本缺少领取藏宝图接口');
-    var claimed = await svc.OIQN(instanceId);
+    var claimed = await svc.OIQN(idKey(instanceId));
     if (claimed !== true) throw Error('游戏未确认领取藏宝图奖励');
     await sleep(600);
     return { status: 'claimed', instanceId: text(instanceId) };

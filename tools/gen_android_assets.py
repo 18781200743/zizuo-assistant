@@ -16,6 +16,8 @@ from app.assist_script import RUNTIME_JS  # noqa: E402
 from app.game_assist import load_mapping  # noqa: E402
 from app.build_info import APP_VERSION  # noqa: E402
 from app.gacha_script import build_runtime as build_gacha_runtime  # noqa: E402
+from app.treasure_script import RUNTIME_JS as TREASURE_RUNTIME_JS  # noqa: E402
+from app.treasure_script import load_routes as load_treasure_routes  # noqa: E402
 
 OUT = ROOT / "android_app" / "js"
 
@@ -50,8 +52,20 @@ def main() -> None:
         "window.ZZ_GACHA_RUNTIME = " + json.dumps(build_gacha_runtime(), ensure_ascii=False) + ";\n",
         encoding="utf-8",
     )
+    # 藏宝图：游戏页运行时 + 线索路线（和 PC 的 app/treasure_script.py 同一份数据）
+    treasure = {
+        "runtime": TREASURE_RUNTIME_JS,
+        "routes": [
+            {"keyword": route.get("raw_keyword") or "", "content": route.get("content") or ""}
+            for route in load_treasure_routes()
+        ],
+    }
+    (OUT / "treasure.js").write_text(
+        "window.ZZ_TREASURE = " + json.dumps(treasure, ensure_ascii=False) + ";\n",
+        encoding="utf-8",
+    )
 
-    for name in ("runtime.js", "mapping.js", "renames.js", "version.js", "gacha.js"):
+    for name in ("runtime.js", "mapping.js", "renames.js", "version.js", "gacha.js", "treasure.js"):
         size = (OUT / name).stat().st_size / 1024
         print(f"{name}: {size:.1f} KB")
 

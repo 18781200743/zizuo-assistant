@@ -60,6 +60,8 @@ DEFAULT_ASSIST: Dict[str, Any] = {
     "fast_timer_shutdown": False,
     # 自动宝箱：每 8 秒检查当前地图的 BOSS 掉落宝箱并自动开箱
     "chest_enabled": False,
+    # 自动领奖：出现「获得奖励」这类弹框时自动点掉（只点弹框自己的按钮）
+    "auto_reward_enabled": False,
     # 解锁迷雾：隐藏当前地图的雾层（客户端显示，不改服务器数据）
     "fog_enabled": False,
     # 开关状态：重启工具后自动恢复（以前重启就变「已关闭」）
@@ -129,6 +131,7 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
                 continue
             item = value[key]
             if key in ("mob_enabled", "boss_enabled", "revive_enabled", "chest_enabled",
+                       "auto_reward_enabled",
                        "fog_enabled", "fast_gold_cap_enabled",
                        "fast_timer_shutdown"):
                 data[key] = bool(item)

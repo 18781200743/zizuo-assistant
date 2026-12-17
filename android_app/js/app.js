@@ -1071,14 +1071,14 @@
           $("blinkInfo").textContent = "寻怪读取失败：" + (error || "无返回");
           return;
         }
-        var items = all.slice();
         var filter = ($("blinkFilter") || {}).value || "all";
+        var items = all.slice();
         if (filter === "boss") {
           items = items.filter(function (m) { return !!m.boss; });
         } else if (filter === "small") {
           items = items.filter(function (m) { return !m.boss; });
         }
-        if (!items.length && !retry) {
+        if (!items.length && !all.length && !retry) {
           $("blinkInfo").textContent = "正在读取附近怪物…";
           setTimeout(function () { refreshMonsterList(true); }, 600);
           return;
@@ -1087,7 +1087,19 @@
         selectedMonster = -1;
         renderMonsterList();
         if (items.length) {
-          $("blinkInfo").textContent = "共 " + items.length + " 只，点一只选中再点「闪现」";
+          var bossN = items.filter(function (m) { return !!m.boss; }).length;
+          $("blinkInfo").textContent = "共 " + items.length + " 只"
+            + (bossN ? "（BOSS " + bossN + " 只）" : "") + "，点一只选中再点「闪现」";
+          return;
+        }
+        if (all.length) {
+          // 读到了怪，只是被筛选条件滤掉：把名字列出来，别让人以为是没刷出来
+          var names = all.slice(0, 12).map(function (m) {
+            return (m.boss ? "★" : "") + (m.name || "怪");
+          }).join("、");
+          $("blinkInfo").textContent = filter === "boss"
+            ? "全部里有 " + all.length + " 只怪，但都没被识别成 BOSS：" + names
+            : "全部里有 " + all.length + " 只怪，筛选后为空：" + names;
           return;
         }
         gameRpcJson("probe", {},
@@ -1099,9 +1111,16 @@
             } else if (!info.units) {
               $("blinkInfo").textContent = "地图单位还没加载，等进入地图后再刷新";
             } else if (!info.monsters) {
-              $("blinkInfo").textContent = "有 " + info.units + " 个单位，但都不是可寻路怪物（NPC/玩家/假人），去野外地图再刷新";
+              if (info.dead) {
+                $("blinkInfo").textContent = "附近没有活怪，已死亡 " + info.dead + " 只"
+                  + ((info.deadNames || []).length ? "（" + info.deadNames.join("、") + "）" : "")
+                  + "，等刷新后再试";
+              } else {
+                $("blinkInfo").textContent = "有 " + info.units + " 个单位，但都不是可寻路怪物（NPC/玩家/假人），去野外地图再刷新";
+              }
             } else {
-              $("blinkInfo").textContent = "有 " + info.monsters + " 只怪但列表为空，稍后再刷新（" + (info.names || []).join("、") + "）";
+              $("blinkInfo").textContent = "有 " + info.monsters + " 只怪但列表为空，稍后再刷新"
+                + ((info.names || []).length ? "（" + info.names.join("、") + "）" : "");
             }
           }
         );
@@ -1292,32 +1311,49 @@
       } else if (action === "probe") {
         var probe;
         try {
-          var G = window.GCOA;
-          if (!G) probe = { error: "NO_GCOA" };
-          else if (!G.QESF || !G.STDU) probe = { error: "NO_MAP" };
-          else if (!G.VZZY) probe = { error: "NO_CORE" };
-          else {
-            var mg = G.VZZY.LSLA && G.VZZY.LSLA();
-            var un = mg && mg.ICUU && mg.ICUU();
-            if (!un || typeof un.VSJG !== "function") probe = { error: "NO_UNITS" };
+          if (a && typeof a.monsterDiag === "function") {
+            // 新运行时：按当前 build 的映射扫一遍，出错原因/死亡数量都能带回来
+            probe = a.monsterDiag();
+          } else {
+            var G = window.GCOA;
+            if (!G) probe = { error: "NO_GCOA" };
+            else if (!G.QESF || !G.STDU) probe = { error: "NO_MAP" };
+            else if (!G.VZZY) probe = { error: "NO_CORE" };
             else {
-              var n = 0, m = 0, names = [];
-              un.VSJG(function (i, u) {
-                n += 1;
-                var isM = typeof u.FYSR === "function" ? u.FYSR() : true;
-                var dead = typeof u.KHGB === "function" ? u.KHGB() : false;
-                if (isM && !dead) {
-                  m += 1;
-                  if (names.length < 3) names.push((u.GUJG && u.GUJG.name) || ("cfg" + u.CXKW));
-                }
-              });
-              probe = { units: n, monsters: m, names: names };
+              var mg = G.VZZY.LSLA && G.VZZY.LSLA();
+              var un = mg && mg.ICUU && mg.ICUU();
+              if (!un || typeof un.VSJG !== "function") probe = { error: "NO_UNITS" };
+              else {
+                var n = 0, m = 0, names = [];
+                un.VSJG(function (i, u) {
+                  n += 1;
+                  var isM = typeof u.FYSR === "function" ? u.FYSR() : true;
+                  var dead = typeof u.KHGB === "function" ? u.KHGB() : false;
+                  if (isM && !dead) {
+                    m += 1;
+                    if (names.length < 3) names.push((u.GUJG && u.GUJG.name) || ("cfg" + u.CXKW));
+                  }
+                });
+                probe = { units: n, monsters: m, names: names };
+              }
             }
           }
         } catch (cause) {
           probe = { error: String((cause && cause.message) || cause) };
         }
         out.value = JSON.stringify(probe);
+      } else if (action === "treasureScan") {
+        out.value = window.__zzTreasure
+          ? window.__zzTreasure.scan()
+          : JSON.stringify({ ok: false, error: "藏宝图运行时未注入" });
+      } else if (action === "treasureProcess") {
+        out.value = JSON.stringify({
+          ret: window.__zzTreasure ? window.__zzTreasure.process(String(p.instanceId || "")) : "missing"
+        });
+      } else if (action === "treasureStatus") {
+        out.value = window.__zzTreasure
+          ? window.__zzTreasure.status()
+          : JSON.stringify({ busy: false, phase: "error", error: "藏宝图运行时未注入", result: null });
       } else {
         throw new Error("未知操作");
       }
@@ -2037,7 +2073,8 @@
   function showFeature(key) {
     var features = [
       ["fast", "fastPanel", "playFast"],
-      ["plank", "plankPanel", "playPlank"]
+      ["plank", "plankPanel", "playPlank"],
+      ["treasure", "treasurePanel", "playTreasure"]
     ];
     features.forEach(function (item) {
       var name = item[0];
@@ -2057,6 +2094,195 @@
 
   var plankRunning = false;
   var plankTimer = null;
+
+  // ---------- 藏宝图 ----------
+  var treasureRunning = false;
+  var treasureStopFlag = false;
+
+  function treasureStatus(text) {
+    var el = $("treasureStatus");
+    if (el) el.textContent = String(text || "");
+  }
+
+  function treasureLog(text) {
+    var el = $("treasureLog");
+    if (!el) return;
+    var line = document.createElement("div");
+    line.textContent = String(text || "");
+    el.appendChild(line);
+    while (el.childNodes.length > 400) el.removeChild(el.firstChild);
+    el.scrollTop = el.scrollHeight;
+  }
+
+  // 和 PC 的 app/treasure_script.py 同一套归一化：去富文本标签 / 「线索：」前缀 / 空白，全角转半角
+  function treasureNormalize(text) {
+    var value = String(text == null ? "" : text);
+    try { value = value.normalize("NFKC"); } catch (e) { /* ignore */ }
+    value = value.replace(/<[^>]*>/g, "");
+    value = value.replace(/^\s*线索\s*[:：]\s*/, "");
+    value = value.replace(/\s+/g, "");
+    return value.trim();
+  }
+
+  function treasureRoutes() {
+    var data = window.ZZ_TREASURE || {};
+    return Array.isArray(data.routes) ? data.routes : [];
+  }
+
+  function treasureMatch(clue) {
+    var hay = treasureNormalize(clue);
+    if (!hay) return null;
+    var best = null;
+    treasureRoutes().forEach(function (route) {
+      var kw = treasureNormalize(route && route.keyword);
+      if (!kw) return;
+      if (hay.indexOf(kw) >= 0 || kw.indexOf(hay) >= 0) {
+        if (!best || kw.length > treasureNormalize(best.keyword).length) best = route;
+      }
+    });
+    return best;
+  }
+
+  function treasureInject() {
+    var data = window.ZZ_TREASURE || {};
+    if (!data.runtime) return false;
+    evalGame("try{delete window.__zzTreasure}catch(e){};" + data.runtime);
+    return true;
+  }
+
+  function treasureScan(cb) {
+    gameRpcJson("treasureScan", {}, function (data, error) {
+      if (error) { cb({ ok: false, error: error }); return; }
+      cb(data || { ok: false, error: "无返回" });
+    });
+  }
+
+  function treasureFinish(text) {
+    treasureRunning = false;
+    treasureStatus(text);
+    treasureLog(text);
+  }
+
+  function treasureRunRoute(content, cb) {
+    var payload = { slots: { 1: String(content || "") }, start: 1 };
+    if (!payload.slots[1].trim()) { cb(false, "路线是空的"); return; }
+    backToGame();
+    loadRunnerSource(function () {
+      injectRunner();
+      setTimeout(function () {
+        gameRpcJson("runStart", { payload: payload }, function (result, error) {
+          if (error || !result || !result.ok) {
+            cb(false, (result && result.message) || error || "启动失败");
+            return;
+          }
+          var deadline = Date.now() + 180000;
+          var poll = function () {
+            if (treasureStopFlag) { gameRpcJson("runStop", {}); cb(false, "已停止"); return; }
+            if (Date.now() > deadline) { gameRpcJson("runStop", {}); cb(false, "路线超时"); return; }
+            gameRpcJson("runStatus", {}, function (st, err) {
+              if (err || !st) { setTimeout(poll, 800); return; }
+              if (st.running) { setTimeout(poll, 600); return; }
+              if (st.error) { cb(false, st.error); return; }
+              cb(true, "ok");
+            });
+          };
+          setTimeout(poll, 600);
+        });
+      }, 400);
+    });
+  }
+
+  function treasureRun() {
+    if (treasureRunning) return;
+    if (!game || !injected) { treasureStatus("先打开游戏并等连接成功"); return; }
+    if (!build || !(window.ZZ_MAPPING && window.ZZ_MAPPING.builds && window.ZZ_MAPPING.builds[build])) {
+      treasureStatus("游戏版本 " + (build || "未知") + " 未适配，请先更新映射");
+      return;
+    }
+    treasureRunning = true;
+    treasureStopFlag = false;
+    treasureLog("开始找藏宝图…");
+    treasureStatus("读取藏宝图…");
+    if (!treasureInject()) { treasureFinish("藏宝图运行时缺失"); return; }
+    treasureScan(function (data) {
+      if (treasureStopFlag) { treasureFinish("已停止"); return; }
+      if (!data.ok) { treasureLog("读取失败：" + (data.error || "")); treasureFinish("读取失败"); return; }
+      var items = data.items || [];
+      if (!items.length) { treasureLog("背包里没有可用的藏宝图。"); treasureFinish("没有可用藏宝图"); return; }
+      if (!treasureRoutes().length) { treasureLog("没有藏宝图路线数据"); treasureFinish("缺少路线数据"); return; }
+      var index = 0;
+      var claimed = 0;
+      var next = function () {
+        if (treasureStopFlag || index >= items.length) {
+          treasureFinish(treasureStopFlag ? "已停止" : "完成，共领取 " + claimed + " 张");
+          return;
+        }
+        var item = items[index];
+        index += 1;
+        treasureStatus("[" + index + "/" + items.length + "] " + (item.clue || item.instanceId));
+        var route = treasureMatch(item.clue);
+        if (!route) {
+          treasureLog("[" + index + "/" + items.length + "] 没有匹配到路线：" + (item.clue || "") + "，跳过");
+          next();
+          return;
+        }
+        treasureLog("[" + index + "/" + items.length + "] 线索：" + item.clue);
+        treasureLog("    匹配路线：" + route.keyword);
+        treasureRunRoute(route.content, function (ok, text) {
+          if (treasureStopFlag) { treasureFinish("已停止"); return; }
+          if (!ok) { treasureLog("    路线执行失败：" + text); next(); return; }
+          treasureLog("    路线完成，正在开启藏宝图…");
+          treasureStatus("开启藏宝图…");
+          gameRpcJson("treasureProcess", { instanceId: item.instanceId }, function (res) {
+            var ret = (res && res.ret) || "missing";
+            if (ret !== "ok") { treasureLog("    原生开启未启动：" + ret); next(); return; }
+            var deadline = Date.now() + 60000;
+            var poll = function () {
+              if (treasureStopFlag) { treasureFinish("已停止"); return; }
+              if (Date.now() > deadline) { treasureLog("    开启/领取超时"); next(); return; }
+              gameRpcJson("treasureStatus", {}, function (st) {
+                st = st || {};
+                if (st.busy || (st.phase !== "done" && st.phase !== "error")) { setTimeout(poll, 500); return; }
+                if (st.phase === "error") { treasureLog("    开启/领取失败：" + (st.error || "未知错误")); next(); return; }
+                var result = st.result || {};
+                if (result.status === "exhausted") { treasureLog("    今日藏宝图次数已用完，停止。"); treasureFinish("次数已用完"); return; }
+                claimed += 1;
+                treasureLog("    已领取：" + (item.clue || item.instanceId));
+                next();
+              });
+            };
+            setTimeout(poll, 400);
+          });
+        });
+      };
+      next();
+    });
+  }
+
+  function treasureRead() {
+    if (treasureRunning) return;
+    treasureLog("读取背包藏宝图线索…");
+    treasureStatus("正在读取…");
+    if (!treasureInject()) { treasureStatus("藏宝图运行时缺失"); return; }
+    treasureScan(function (data) {
+      if (!data.ok) { treasureLog("读取失败：" + (data.error || "")); treasureStatus("读取失败"); return; }
+      var items = data.items || [];
+      if (!items.length) { treasureLog("背包里没有可用的藏宝图。"); treasureStatus("没有可用藏宝图"); return; }
+      treasureLog("找到 " + items.length + " 张可用藏宝图" + (data.exhausted ? "（今日次数已用完）" : "") + "：");
+      items.forEach(function (item, i) {
+        treasureLog("[" + (i + 1) + "] " + (item.clue || "(无线索)") +
+          "\n    位置：" + (item.position || "-") + " 实例：" + item.instanceId);
+      });
+      treasureStatus("共 " + items.length + " 张可用藏宝图");
+    });
+  }
+
+  function treasureStopRun() {
+    if (!treasureRunning) { treasureStatus("没有在跑"); return; }
+    treasureStopFlag = true;
+    treasureStatus("正在停止…");
+    gameRpcJson("runStop", {});
+  }
 
   function plankSetStatus(text) {
     var el = $("plankStatus");
@@ -2325,6 +2551,16 @@
     if (playFastBtn) playFastBtn.onclick = function () {
       withAccess("极速快乐", function () { showFeature("fast"); });
     };
+    var playTreasureBtn = $("playTreasure");
+    if (playTreasureBtn) playTreasureBtn.onclick = function () {
+      withAccess("藏宝图", function () { showFeature("treasure"); });
+    };
+    var treasureReadBtn = $("treasureRead");
+    if (treasureReadBtn) treasureReadBtn.onclick = function () { withAccess("藏宝图", treasureRead); };
+    var treasureRunBtn = $("treasureRun");
+    if (treasureRunBtn) treasureRunBtn.onclick = function () { withAccess("藏宝图", treasureRun); };
+    var treasureStopBtn = $("treasureStop");
+    if (treasureStopBtn) treasureStopBtn.onclick = function () { withAccess("藏宝图", treasureStopRun); };
     var fastStartBtn = $("fastStart");
     if (fastStartBtn) fastStartBtn.onclick = function () {
       withAccess("极速快乐", startFast);

@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 239
+RUNTIME_VERSION = 241
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 239
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 239;
+  const VERSION = 241;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -160,6 +160,8 @@ RUNTIME_JS = r"""
     },
     // 解锁迷雾：把地图上的 mistLayer / mistShadowLayer 临时隐藏，换图后自动重新隐藏
     fog: { enabled: false, reason: '尚未开启', hidden: [] },
+    // 自动领取奖励弹框：出现「获得奖励」这类弹框时，点它自己的按钮
+    autoReward: { enabled: false, count: 0, reason: '尚未开启', nextAt: 0 },
     // 实验：远程攻击。临时放大英雄攻击/视野半径，默认关闭，不持久化。
     longRange: { enabled: false, reason: '尚未开启', saved: [] },
     red: {
@@ -2364,6 +2366,99 @@ RUNTIME_JS = r"""
     }
   }
 
+  /* ---- 自动领取奖励弹框：出现「获得奖励」这类弹框时，点它自己的按钮 ---- */
+
+  const AUTO_REWARD_WORDS = ['获得奖励', '恭喜获得'];
+
+  function autoRewardButtonOf(cc, node) {
+    const comps = node._components || [];
+    for (let i = 0; i < comps.length; i++) {
+      try { if (cc.js.getClassName(comps[i]) === 'cc.Button') return comps[i]; } catch (_) { /* ignore */ }
+    }
+    return null;
+  }
+
+  function autoRewardFindIn(cc, root, limit) {
+    const queue = [root];
+    let seen = 0;
+    while (queue.length && seen < limit) {
+      seen += 1;
+      const node = queue.shift();
+      if (!node || node.activeInHierarchy === false) continue;
+      const btn = autoRewardButtonOf(cc, node);
+      if (btn) return btn;
+      const kids = node.children || [];
+      for (let i = 0; i < kids.length; i++) queue.push(kids[i]);
+    }
+    return null;
+  }
+
+  /** 找「获得奖励」弹框上的按钮：文字匹配后先往上找按钮，再在文字节点的子树里找。 */
+  function autoRewardTarget() {
+    const cc = window.cc;
+    const scene = cc && cc.director && typeof cc.director.getScene === 'function' ? cc.director.getScene() : null;
+    if (!scene || !cc.js) return null;
+    const stack = [scene];
+    let guard = 0;
+    while (stack.length && guard < 6000) {
+      guard += 1;
+      const node = stack.pop();
+      if (!node || node.activeInHierarchy === false) continue;
+      let label = '';
+      const comps = node._components || [];
+      for (let i = 0; i < comps.length; i++) {
+        let cls = '';
+        try { cls = cc.js.getClassName(comps[i]); } catch (_) { cls = ''; }
+        if (cls !== 'cc.Label') continue;
+        const text = String(comps[i].string || '').trim();
+        if (text && AUTO_REWARD_WORDS.some(word => text.indexOf(word) >= 0)) { label = text; break; }
+      }
+      if (label) {
+        let p = node;
+        for (let up = 0; up < 6 && p; up += 1, p = p.parent) {
+          const btn = autoRewardButtonOf(cc, p);
+          if (btn) return { comp: btn, node: btn.node || p, label: label };
+        }
+        // 箭头按钮通常是文字节点的兄弟：从文字往上一层一层找最近的按钮
+        let q = node;
+        for (let up = 0; up < 3 && q; up += 1, q = q.parent) {
+          const inner = autoRewardFindIn(cc, q, 300);
+          if (inner) return { comp: inner, node: inner.node || q, label: label };
+        }
+      }
+      const kids = node.children || [];
+      for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+    }
+    return null;
+  }
+
+  function tickAutoReward() {
+    const box = state.autoReward;
+    if (!box.enabled) return;
+    const ts = now();
+    if (ts < (box.nextAt || 0)) return;
+    box.nextAt = ts + 400;
+    let hit = null;
+    try { hit = autoRewardTarget(); } catch (_) { hit = null; }
+    if (!hit) {
+      box.reason = '监控中：奖励弹框一出现就自动点';
+      return;
+    }
+    try {
+      // 和「传送并追踪」同一个套路：能走按钮自己的触摸回调就先走，再补一次 click 事件
+      const comp = hit.comp;
+      if (comp && typeof comp._onTouchBegan === 'function') {
+        try { comp._onTouchBegan({}); comp._onTouchEnded({}); } catch (_) { /* 失败就只发 click */ }
+      }
+      hit.node.emit('click', comp);
+      box.count += 1;
+      box.reason = '已点「' + String(hit.label).slice(0, 12) + '」（本次运行 ' + box.count + ' 个）';
+      box.nextAt = now() + 800;
+    } catch (cause) {
+      box.reason = '点奖励弹框失败：' + msgOf(cause);
+    }
+  }
+
   /* ---- 实验：远程攻击（只改客户端半径，服务端可能校验） ---- */
 
   function longRangeConfig() {
@@ -3737,7 +3832,7 @@ RUNTIME_JS = r"""
 
   /* ---- 视野（初始索敌半径） ---- */
 
-  function visionRows(cfg) {
+  function visionRows(cfg, all) {
     const manager = combatManager(cfg);
     const monsters = manager[cfg.config.table](cfg.config.monsterTable);
     if (!Array.isArray(monsters)) throw Error('怪物配置表（' + cfg.config.monsterTable + '）读取失败');
@@ -3745,7 +3840,9 @@ RUNTIME_JS = r"""
     for (const row of monsters) {
       if (!row) continue;
       const value = row[cfg.config.vision];
-      if (typeof value === 'number' && value >= 300 && value <= 600) rows.push(row);
+      if (typeof value !== 'number') continue;
+      // 隐身（0 视野）连 BOSS 一起压：只要原本有索敌半径就收；扩大索敌仍只动普通怪
+      if (all ? value > 0 : (value >= 300 && value <= 600)) rows.push(row);
     }
     if (!rows.length) throw Error('怪物配置里没找到可改的视野字段（版本可能变了）');
     return { manager, monsters, rows };
@@ -3753,7 +3850,7 @@ RUNTIME_JS = r"""
 
   function applyVision(cfg, mode) {
     const target = mode === 0 ? 0 : ((cfg.vision && cfg.vision.expand) || 1400);
-    const scan = visionRows(cfg);
+    const scan = visionRows(cfg, mode === 0);
     const world = combatWorld(cfg);
     const core = world[cfg.world.core];
     const list = combat.vision.written;
@@ -3948,7 +4045,7 @@ RUNTIME_JS = r"""
       item.enabled = true;
       item.value = number;
       item.reason = number === 0
-        ? '已开启：初始索敌 0（怪不会主动发现你）'
+        ? '已开启：索敌 0（小怪和 BOSS 都不会主动发现你）'
         : '已开启：索敌半径 ' + info.target + '（配置 ' + info.configs + ' 项 / 单位 ' + info.units + ' 只）';
       return { ok: true, message: item.reason };
     }
@@ -5014,18 +5111,28 @@ RUNTIME_JS = r"""
     }
   }
 
-  function monsterList() {
+  /**
+   * 扫一遍当前地图的怪：列表 + 出错原因 + 计数。
+   * 「刷新怪物」列表和为空时的诊断共用这一份，保证两边看到的是一回事。
+   * 单个单位/可选字段读失败只跳过那一只，不再让整个列表变成空。
+   */
+  function scanMonsters() {
+    const out = { list: [], error: '', units: 0, skipped: 0, dead: 0, deadNames: [] };
     try {
       const mapCfg = mapConfig();
       const ctx = mapContext();
       const core = ctx.core;
       const world = ctx.holder;
-      const mgr = core[mapCfg.manager]();
-      const team = core[mapCfg.team](world[mapCfg.player]);
-      const ids = mgr[mapCfg.members](team) || [];
-      const leader = ids.length ? core[mapCfg.read](ids[0]) : null;
-      const lx = leader ? leader.ADUX : 0;
-      const ly = leader ? leader.WUZI : 0;
+      // 队长位置只用来算距离：这段读不到就给 0，不该把整个列表拖垮
+      let lx = 0;
+      let ly = 0;
+      try {
+        const mgr = core[mapCfg.manager]();
+        const team = core[mapCfg.team](world[mapCfg.player]);
+        const ids = (mgr && typeof mgr[mapCfg.members] === 'function' ? mgr[mapCfg.members](team) : null) || [];
+        const leader = ids.length && typeof core[mapCfg.read] === 'function' ? core[mapCfg.read](ids[0]) : null;
+        if (leader) { lx = Number(leader.ADUX) || 0; ly = Number(leader.WUZI) || 0; }
+      } catch (_) { lx = 0; ly = 0; }
       const matchers = bossMatchers(mapCfg);
       const bossOf = (unit, maxHp) => {
         const u = ctx.cfg.unit;
@@ -5034,36 +5141,67 @@ RUNTIME_JS = r"""
         const text = (tag + ' ' + String(point.name || '') + ' ' + String(point.pointID || '')).toLowerCase();
         return unitIsBoss(unit, u, matchers, text, unit[u.template], maxHp);
       };
-      const out = [];
+      const u = ctx.cfg.unit;
       ctx.units[ctx.cfg.each](function (_index, unit) {
-        if (!unit) return false;
-        const u = ctx.cfg.unit;
-        if (typeof unit[u.monster] === 'function' && unit[u.monster]() !== true) return false;
-        if (typeof unit[u.dead] === 'function' && unit[u.dead]()) return false;
-        const point = unit[u.point] || {};
-        let hp = null, maxHp = null;
-        try { if (typeof unit.VTGJ === 'function') hp = unit.VTGJ(); } catch (_) { hp = null; }
-        try { if (typeof unit.NXDX === 'function') maxHp = unit.NXDX(); } catch (_) { maxHp = null; }
-        const stats = monsterStatsOf(unit, mapCfg);
-        out.push({
-          x: Math.round(unit.ADUX),
-          y: Math.round(unit.WUZI),
-          name: String(point.name || ''),
-          cfg: unit[u.id],
-          boss: bossOf(unit, maxHp),
-          d: Math.round(Math.hypot(unit.ADUX - lx, unit.WUZI - ly)),
-          hp: Number.isFinite(hp) ? Math.round(hp) : null,
-          maxHp: Number.isFinite(maxHp) ? Math.round(maxHp) : null,
-          stats: stats,
-        });
+        try {
+          if (!unit) return false;
+          out.units += 1;
+          let isMonster = true;
+          try { isMonster = typeof unit[u.monster] !== 'function' || unit[u.monster]() === true; } catch (_) { isMonster = false; }
+          if (!isMonster) { out.skipped += 1; return false; }
+          const point = unit[u.point] || {};
+          const name = String(point.name || '');
+          let dead = false;
+          try { dead = typeof unit[u.dead] === 'function' && !!unit[u.dead](); } catch (_) { dead = false; }
+          if (dead) {
+            // 死怪还留在单位列表里（这是游戏的行为）：列表不显示，但诊断要能说清楚
+            out.dead += 1;
+            if (name && out.deadNames.length < 12) out.deadNames.push(name);
+            return false;
+          }
+          let hp = null, maxHp = null;
+          try { if (typeof unit.VTGJ === 'function') hp = unit.VTGJ(); } catch (_) { hp = null; }
+          try { if (typeof unit.NXDX === 'function') maxHp = unit.NXDX(); } catch (_) { maxHp = null; }
+          const stats = monsterStatsOf(unit, mapCfg);
+          out.list.push({
+            x: Math.round(Number(unit.ADUX) || 0),
+            y: Math.round(Number(unit.WUZI) || 0),
+            name: name,
+            cfg: unit[u.id],
+            boss: bossOf(unit, maxHp),
+            d: Math.round(Math.hypot((Number(unit.ADUX) || 0) - lx, (Number(unit.WUZI) || 0) - ly)),
+            hp: Number.isFinite(hp) ? Math.round(hp) : null,
+            maxHp: Number.isFinite(maxHp) ? Math.round(maxHp) : null,
+            stats: stats,
+          });
+        } catch (_) { /* 单只怪读失败不影响其他怪 */ }
         return false;
       });
       // BOSS 排前面，同类按距离
-      out.sort((a, b) => (b.boss - a.boss) || (a.d - b.d));
-      return out;
-    } catch (_) {
-      return [];
+      out.list.sort((a, b) => (b.boss - a.boss) || (a.d - b.d));
+    } catch (cause) {
+      out.error = msgOf(cause);
     }
+    return out;
+  }
+
+  function monsterList() {
+    return scanMonsters().list;
+  }
+
+  /** 「刷新怪物」为空时的诊断：出错原因、单位/怪物/死亡计数、名字（BOSS 带 ★）。 */
+  function monsterDiag() {
+    const scan = scanMonsters();
+    return {
+      error: scan.error,
+      units: scan.units,
+      skipped: scan.skipped,
+      dead: scan.dead,
+      monsters: scan.list.length,
+      bosses: scan.list.filter(item => item.boss).length,
+      names: scan.list.slice(0, 12).map(item => (item.boss ? '★' : '') + (item.name || '怪')),
+      deadNames: scan.deadNames,
+    };
   }
 
   /**
@@ -6164,6 +6302,8 @@ RUNTIME_JS = r"""
     try { tickChest(); } catch (cause) { state.chest.reason = '宝箱异常：' + msgOf(cause); }
     // 解锁迷雾：地图换图后重新隐藏雾层
     try { tickFog(); } catch (_) { /* ignore */ }
+    // 自动领奖：奖励弹框出现就点掉
+    try { tickAutoReward(); } catch (cause) { state.autoReward.reason = '自动领奖异常：' + msgOf(cause); }
     // 实验远程攻击：换图/新英雄后重新放大半径
     try { tickLongRange(); } catch (_) { /* ignore */ }
     // 未登录时给手机登录页补上「微信扫码登录」入口
@@ -6282,6 +6422,11 @@ RUNTIME_JS = r"""
         enabled: state.fog.enabled,
         reason: state.fog.reason,
         hidden: state.fog.hidden ? state.fog.hidden.length : 0,
+      },
+      autoReward: {
+        enabled: state.autoReward.enabled,
+        count: state.autoReward.count,
+        reason: state.autoReward.reason,
       },
       longRange: {
         enabled: state.longRange.enabled,
@@ -6700,6 +6845,14 @@ RUNTIME_JS = r"""
       // 手动再开一次 = 允许再试一次重进
       state.map.enterBlocked = false;
       return { ok: true, message: label + '死亡后等待已开启：' + seconds + ' 秒后重进当前地图' };
+    }
+
+    if (feature === 'autoReward') {
+      const enabled = !!value;
+      state.autoReward.enabled = enabled;
+      state.autoReward.nextAt = 0;
+      state.autoReward.reason = enabled ? '监控中：奖励弹框一出现就自动点' : '已关闭';
+      return { ok: true, message: enabled ? '自动领取奖励已开启' : '自动领取奖励已关闭' };
     }
 
     if (feature === 'chest') {
@@ -7550,6 +7703,7 @@ RUNTIME_JS = r"""
     snapshot,
     heroes: heroList,
     monsters: monsterList,
+    monsterDiag,
     monsterProbe,
     monsterCount,
     muteAllMonsters,

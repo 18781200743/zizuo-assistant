@@ -1837,6 +1837,17 @@ class AppUI:
         )
         self.assist_chest_check.pack(side=tk.LEFT, padx=(14, 0))
         self.assist_chest_status = tk.StringVar(value="尚未开启")
+        self._reward_toggle_pending = 0.0
+        self.assist_reward_var = tk.BooleanVar(value=False)
+        self.assist_reward_check = ttk.Checkbutton(
+            action_row, text="自动领奖", variable=self.assist_reward_var,
+            command=lambda: self.toggle_assist("autoReward"),
+        )
+        self.assist_reward_check.pack(side=tk.LEFT, padx=(14, 0))
+        self.assist_reward_status = tk.StringVar(value="尚未开启")
+        ttk.Label(
+            action_row, textvariable=self.assist_reward_status, foreground="#9fb0c9"
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
         self.assist_gold_var = tk.StringVar(value="BOSS 金币 0")
         ttk.Label(
@@ -2055,15 +2066,25 @@ class AppUI:
         self.assist_cooldown_status = tk.StringVar(value="尚未开启")
         ttk.Label(combat, textvariable=self.assist_cooldown_status, foreground="#9fb0c9", wraplength=320).grid(row=2, column=4, sticky=tk.W, pady=(6, 0))
 
+        ttk.Label(combat, text="隐身").grid(row=3, column=0, sticky=tk.W, pady=(6, 0))
+        self.assist_stealth_btn = ttk.Button(
+            combat, text="开启", width=6, command=self.toggle_stealth,
+        )
+        self.assist_stealth_btn.grid(row=3, column=1, sticky=tk.W, padx=(8, 4), pady=(6, 0))
+        self.assist_stealth_status = tk.StringVar(value="尚未开启")
+        ttk.Label(
+            combat, textvariable=self.assist_stealth_status, foreground="#9fb0c9", wraplength=352,
+        ).grid(row=3, column=2, columnspan=3, sticky=tk.W, pady=(6, 0))
+
         self.assist_long_btn = ttk.Button(
             combat, text="实验：远程攻击", width=13, command=self.toggle_long_range,
         )
-        self.assist_long_btn.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
+        self.assist_long_btn.grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
         self.assist_long_status = tk.StringVar(value="默认关闭；可能被服务器判定战斗数据不一致")
         ttk.Label(
             combat, textvariable=self.assist_long_status, foreground="#f87171",
             wraplength=300, justify=tk.LEFT,
-        ).grid(row=3, column=2, columnspan=3, sticky=tk.W, padx=(8, 0), pady=(6, 0))
+        ).grid(row=4, column=2, columnspan=3, sticky=tk.W, padx=(8, 0), pady=(6, 0))
 
         ttk.Label(
             combat,
@@ -2074,11 +2095,11 @@ class AppUI:
             ),
             foreground="#f87171",
             wraplength=432,
-        ).grid(row=4, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        ).grid(row=5, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
 
         if self.dev_mode:
             row = ttk.Frame(combat)
-            row.grid(row=5, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
+            row.grid(row=6, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
             ttk.Button(row, text="诊断（查字段）", command=self.diagnose_assist).pack(side=tk.LEFT, padx=2)
             ttk.Button(row, text="自测重进", command=self.self_test_assist).pack(side=tk.LEFT, padx=2)
             ttk.Button(row, text="保存辅助设置", command=self.save_all).pack(side=tk.LEFT, padx=2)
@@ -4778,6 +4799,18 @@ class AppUI:
                     fog_status.set("正在恢复上次的解锁状态…")
             except Exception:  # noqa: BLE001
                 pass
+        if cfg.get("auto_reward_enabled"):
+            try:
+                self.assist.set_feature("autoReward", True)
+                self._reward_toggle_pending = time.monotonic() + 1.5
+                reward_var = getattr(self, "assist_reward_var", None)
+                reward_status = getattr(self, "assist_reward_status", None)
+                if reward_var is not None:
+                    reward_var.set(True)
+                if reward_status is not None:
+                    reward_status.set("正在恢复上次的开启状态…")
+            except Exception:  # noqa: BLE001
+                pass
 
     def _auto_connect_assist(self) -> None:
         """界面一打开就连上（和参考工具一样，不需要「启动辅助」这一步）。"""
@@ -5038,6 +5071,29 @@ class AppUI:
             self.append_log(f"已发送：{'开启' if enabled else '关闭'}自动宝箱")
             return
 
+        if feature == "autoReward":
+            enabled = bool(self.assist_reward_var.get())
+            self._reward_toggle_pending = time.monotonic() + 1.5
+            try:
+                self.assist.set_feature("autoReward", enabled)
+            except Exception as exc:  # noqa: BLE001
+                self.assist_reward_var.set(not enabled)
+                self.assist_reward_status.set("失败：%s" % exc)
+                return
+            try:
+                assist_cfg = normalize_assist(self.config.get("assist"))
+                assist_cfg["auto_reward_enabled"] = enabled
+                self.config["assist"] = assist_cfg
+                self._save_config_async()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.assist_reward_status.set("正在开启…" if enabled else "正在关闭…")
+            except tk.TclError:
+                pass
+            self.append_log(f"已发送：{'开启' if enabled else '关闭'}自动领奖")
+            return
+
         if feature == "redPacket":
             try:
                 red_ms = max(5, min(50, int(self.assist_red_ms_var.get().strip() or "20")))
@@ -5145,6 +5201,27 @@ class AppUI:
             btn.configure(text="开启" if closing else "关闭")
         status.set("正在关闭…" if closing else "正在应用…")
         self.append_log(f"已发送：{'关闭' if closing else '开启'}{label}")
+
+    def toggle_stealth(self) -> None:
+        """隐身：把怪物（含 BOSS）的索敌半径压成 0（只改客户端配置，会被服务端校验）。"""
+        if not self.assist.running:
+            self.start_assist()
+        combat = (self.assist.state or {}).get("combat") or {}
+        vision = combat.get("vision") or {}
+        on = bool(vision.get("enabled")) and int(vision.get("value") or 0) == 0
+        try:
+            self.assist.set_feature("vision", -1 if on else 0)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.assist_stealth_status.set("失败：%s" % exc)
+            except tk.TclError:
+                pass
+            return
+        self.assist_stealth_btn.configure(text="开启" if on else "关闭")
+        self.assist_stealth_status.set("正在关闭…" if on else "正在开启…")
+        self.append_log(
+            "已发送：" + ("关闭" if on else "开启") + "隐身（怪物索敌 0，含 BOSS）"
+        )
 
     def _revive_flash(self, text: str) -> None:
         """只显示按钮点击结果，1.6 秒后自动清掉。"""
@@ -6680,6 +6757,7 @@ class AppUI:
         mob = state.get("mob") or {}
         boss = state.get("boss") or {}
         chest = state.get("chest") or {}
+        auto_reward = state.get("autoReward") or {}
         fog = state.get("fog") or {}
         red = state.get("redPacket") or {}
 
@@ -6702,6 +6780,7 @@ class AppUI:
                        self.assist_red_btn,
                        self.assist_damage_btn, self.assist_shield_btn,
                        self.assist_cooldown_btn, self.assist_long_btn,
+                       self.assist_stealth_btn,
                        self.assist_revive_btn, self.assist_revive_now_btn,
                        self.assist_clear_stuck_btn, self.assist_fog_btn):
             button.configure(state=tk.DISABLED if gap else tk.NORMAL)
@@ -6714,12 +6793,27 @@ class AppUI:
                 self.assist_chest_var.set(bool(chest.get("enabled")))
             except tk.TclError:
                 pass
+        try:
+            self.assist_reward_check.configure(state=tk.DISABLED if gap else tk.NORMAL)
+        except tk.TclError:
+            pass
+        if time.monotonic() >= getattr(self, "_reward_toggle_pending", 0.0):
+            try:
+                self.assist_reward_var.set(bool(auto_reward.get("enabled")))
+            except tk.TclError:
+                pass
+        self.assist_reward_status.set(str(auto_reward.get("reason") or "尚未开启"))
 
         self.assist_mob_btn.configure(text="关闭" if mob.get("enabled") else "开启")
         self.assist_boss_btn.configure(text="关闭" if boss.get("enabled") else "开启")
         self.assist_damage_btn.configure(text="关闭" if damage.get("enabled") else "开启")
         self.assist_shield_btn.configure(text="关闭" if (combat.get("shield") or {}).get("enabled") else "开启")
         self.assist_cooldown_btn.configure(text="关闭" if cooldown.get("enabled") else "开启")
+        stealth_on = bool(vision.get("enabled")) and int(vision.get("value") or 0) == 0
+        self.assist_stealth_btn.configure(text="关闭" if stealth_on else "开启")
+        self.assist_stealth_status.set(
+            str(vision.get("reason") or "") if vision.get("enabled") else "尚未开启"
+        )
         self.assist_red_btn.configure(text="关闭" if red.get("enabled") else "开启")
 
         self.assist_mob_status.set(str(mob.get("reason") or "待接入"))
