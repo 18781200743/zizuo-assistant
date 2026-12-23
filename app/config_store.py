@@ -41,6 +41,8 @@ DEFAULT_ASSIST: Dict[str, Any] = {
     "boss_seconds": 3,
     # 红包领取频道（world=世界 / cross=跨服 / guild=公会），默认全选
     "red_channels": ["world", "cross", "guild"],
+    # 红包领取随机间隔：1-10 / 10-50 / 50-100 / 100-200，默认 100-200
+    "red_gap": "100-200",
     # 极速快乐·快乐刷金 勾选的怪物（默认全选）
     "fast_gold_monsters": FAST_GOLD_MONSTERS.copy(),
     # 极速快乐·每小时金币上限：达到后休息到下一个整点自动继续（0 = 不限）
@@ -197,6 +199,9 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
             elif key == "names":
                 if isinstance(item, dict):
                     data[key] = {str(k): str(v) for k, v in item.items() if isinstance(v, str)}
+            elif key == "red_gap":
+                text = str(item or "").strip()
+                data[key] = text if text in ("1-10", "10-50", "50-100", "100-200") else "100-200"
             elif key == "red_channels":
                 if isinstance(item, list):
                     picked = []

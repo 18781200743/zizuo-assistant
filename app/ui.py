@@ -1878,8 +1878,30 @@ class AppUI:
         self.assist_red_btn.grid(row=0, column=3, padx=(6, 4))
         self.assist_red_status = tk.StringVar(value="尚未开启")
 
+        gap_row = ttk.Frame(free)
+        gap_row.grid(row=1, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        ttk.Label(gap_row, text="领取间隔").pack(side=tk.LEFT)
+        gap_labels = {
+            "1-10": "1-10ms 随机",
+            "10-50": "10-50ms 随机",
+            "50-100": "50-100ms 随机",
+            "100-200": "100-200ms 随机",
+        }
+        gap_code = str(assist.get("red_gap") or "100-200")
+        self.assist_red_gap_var = tk.StringVar(
+            value=gap_labels.get(gap_code, gap_labels["100-200"])
+        )
+        self.assist_red_gap_box = ttk.Combobox(
+            gap_row, textvariable=self.assist_red_gap_var, state="readonly",
+            width=15, values=tuple(gap_labels.values()),
+        )
+        self.assist_red_gap_box.pack(side=tk.LEFT, padx=(8, 0))
+        self.assist_red_gap_box.bind(
+            "<<ComboboxSelected>>", lambda _e: self._on_red_gap_change()
+        )
+
         ch_row = ttk.Frame(free)
-        ch_row.grid(row=1, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        ch_row.grid(row=2, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
         ttk.Label(ch_row, text="领取频道").pack(side=tk.LEFT)
         red_channels = set(assist.get("red_channels") or ("world", "cross", "guild"))
         self.assist_red_ch_vars: Dict[str, tk.BooleanVar] = {}
@@ -1894,7 +1916,7 @@ class AppUI:
         ttk.Label(
             free, textvariable=self.assist_red_status, foreground="#9fb0c9",
             wraplength=430, justify=tk.LEFT,
-        ).grid(row=2, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
+        ).grid(row=3, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
 
         # ---------- 快速复活 ----------
         revive = ttk.LabelFrame(parent, text="快速复活", padding=6)
@@ -4717,9 +4739,40 @@ class AppUI:
                 except Exception:  # noqa: BLE001
                     pass
             assist["red_channels"] = picked
+        if getattr(self, "assist_red_gap_var", None) is not None:
+            assist["red_gap"] = self._red_gap_code()
         assist["revive_mode"] = "tp"
         assist["revive_delay"] = 0
         self.config["assist"] = assist
+
+    def _red_gap_code(self) -> str:
+        text = ""
+        try:
+            text = str(self.assist_red_gap_var.get()).strip()
+        except Exception:  # noqa: BLE001
+            text = ""
+        if text.startswith("1-10"):
+            return "1-10"
+        if text.startswith("10-50"):
+            return "10-50"
+        if text.startswith("50-100"):
+            return "50-100"
+        return "100-200"
+
+    def _on_red_gap_change(self) -> None:
+        gap = self._red_gap_code()
+        try:
+            assist_cfg = normalize_assist(self.config.get("assist"))
+            assist_cfg["red_gap"] = gap
+            self.config["assist"] = assist_cfg
+            self._save_config_async()
+        except Exception:  # noqa: BLE001
+            pass
+        if self.assist.running:
+            try:
+                self.assist.set_feature("redGap", gap)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _red_channel_values(self) -> List[str]:
         ch_vars = getattr(self, "assist_red_ch_vars", None) or {}
@@ -4758,6 +4811,7 @@ class AppUI:
             cfg = normalize_assist(self.config.get("assist"))
             channels = list(cfg.get("red_channels") or ("world", "cross", "guild"))
             self.assist.set_feature("redChannels", channels)
+            self.assist.set_feature("redGap", str(cfg.get("red_gap") or "100-200"))
         except Exception:  # noqa: BLE001
             pass
         self._restore_assist_features()

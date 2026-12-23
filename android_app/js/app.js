@@ -2414,6 +2414,26 @@
       if (backToGame()) return;
       showPage("pageHome");
     };
+    var RED_GAP_KEY = "zz_red_gap";
+    var redGapEl = $("redGap");
+    function currentRedGap() {
+      var el = $("redGap");
+      var v = el ? String(el.value) : "100-200";
+      return (v === "1-10" || v === "10-50" || v === "50-100" || v === "100-200") ? v : "100-200";
+    }
+    if (redGapEl) {
+      try {
+        var savedRedGap = localStorage.getItem(RED_GAP_KEY);
+        if (savedRedGap === "1-10" || savedRedGap === "10-50" || savedRedGap === "50-100" || savedRedGap === "100-200") {
+          redGapEl.value = savedRedGap;
+        }
+      } catch (e) { /* ignore */ }
+      redGapEl.onchange = function () {
+        var v = currentRedGap();
+        try { localStorage.setItem(RED_GAP_KEY, v); } catch (e) { /* ignore */ }
+        send("redGap", v);
+      };
+    }
     var RED_CH_KEY = "zz_red_channels";
     var RED_CH_BOXES = [["redChWorld", "world"], ["redChCross", "cross"], ["redChGuild", "guild"]];
     function currentRedChannels() {
@@ -2447,6 +2467,7 @@
     }
     $("fRed").onclick = function () {
       withAccess("地图 / 红包", function () {
+        send("redGap", currentRedGap());
         send("redChannels", currentRedChannels());
         toggle("redPacket");
       });

@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 258
+RUNTIME_VERSION = 263
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 258
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 258;
+  const VERSION = 263;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -59,9 +59,14 @@ RUNTIME_JS = r"""
   const RETRY_MS = 3000;      // 解析失败的重试间隔
   // 事件只负责「把包放进队列」，领取请求逐个发：
   // 完全无限连发会让服务器持续返回 303005（请求太快），反而一个都抢不到；
-  // 首个包立即发，后续包每次随机间隔 10~50ms；遇到 303005 只短暂让路 0.3 秒重抢。
-  const CLAIM_GAP_MIN_MS = 10;     // 两次领取之间的最小随机间隔
-  const CLAIM_GAP_MAX_MS = 50;     // 两次领取之间的最大随机间隔
+  // 首个包立即发，后续包按界面选择的随机区间限速；遇到 303005 只短暂让路 0.3 秒重抢。
+  const CLAIM_GAP_MODES = {
+    '1-10': [1, 10],
+    '10-50': [10, 50],
+    '50-100': [50, 100],
+    '100-200': [100, 200],
+  };
+  const CLAIM_GAP_DEFAULT_MODE = '100-200';
   const CLAIM_MAX_INFLIGHT = 1;    // 同一时间只发一个领取请求
   const CLAIM_TOOFAST_BACKOFF_MS = 300; // 303005 只短暂让路 0.3 秒再重试
   const CLAIM_QUEUE_MAX = 64;
@@ -156,7 +161,7 @@ RUNTIME_JS = r"""
     red: {
       enabled: false, reason: '尚未开启', today: 0, date: '', claimed: 0, failed: 0,
       pending: 0, seen: Object.create(null), available: false,
-      role: '', nextClaimAt: 0, tooFastUntil: 0,
+      role: '', nextClaimAt: 0, tooFastUntil: 0, gapMode: CLAIM_GAP_DEFAULT_MODE,
       // 领取频道过滤（世界/跨服/公会）与红包 id -> 频道缓存
       channels: { world: true, cross: true, guild: true },
       chanOf: Object.create(null),
@@ -504,6 +509,18 @@ RUNTIME_JS = r"""
           }
           signatures[slot] = { list, len: list.length, last };
           const packets = [];
+          // 频道按消息里的 channel 字符串（world_xxx / cross_v2_xxx / guild_xxx）识别，
+          // 找不到再退回聊天分组序号（实测 0=世界 1=跨服 2=公会）。
+          let groupKind = '';
+          for (let g = list.length - 1; g >= 0 && !groupKind; g -= 1) {
+            groupKind = redKindFromObject(list[g]);
+          }
+          if (!groupKind) {
+            const groupNum = Number(groupKey);
+            if (groupNum === 0) groupKind = 'world';
+            else if (groupNum === 1) groupKind = 'cross';
+            else if (groupNum === 2) groupKind = 'guild';
+          }
           // 扫满整段（最多 100 条）：红包可能在 24 条以外，漏了就被别人抢走
           const start = Math.max(0, list.length - RED_SCAN_MSG);
           for (let i = list.length - 1; i >= start; i -= 1) {
@@ -512,8 +529,8 @@ RUNTIME_JS = r"""
             const info = detail && detail[ctx.chatCfg.info];
             if (info && typeof info === 'object') {
               const pid = packetId(info);
-              if (pid && groupKey !== undefined && groupKey !== null) {
-                state.red.chanOf[pid] = groupKey;
+              if (pid) {
+                state.red.chanOf[pid] = redKindFromObject(message) || groupKind || '';
               }
               packets.push(info);
             }
@@ -882,16 +899,33 @@ RUNTIME_JS = r"""
     return value === undefined || value === null ? '' : String(value);
   }
 
-  /** 频道原始值 → world / cross / guild；认不出来返回空。 */
+  /** 频道原始值 → world / cross / guild；只认频道标识，避免聊天正文误判。 */
   function redChannelKind(raw) {
-    const text = String(raw === undefined || raw === null ? '' : raw).toLowerCase();
-    if (!text) return '';
-    if (text.indexOf('cross') >= 0 || text.indexOf('kuafu') >= 0
-      || text.indexOf('kua') >= 0 || text.indexOf('跨服') >= 0) return 'cross';
-    if (text.indexOf('guild') >= 0 || text.indexOf('union') >= 0
-      || text.indexOf('gonghui') >= 0 || text.indexOf('公会') >= 0) return 'guild';
-    if (text.indexOf('world') >= 0 || text.indexOf('shijie') >= 0
-      || text.indexOf('世界') >= 0) return 'world';
+    const rawText = String(raw === undefined || raw === null ? '' : raw).trim();
+    if (!rawText || rawText.length > 48) return '';
+    const text = rawText.toLowerCase();
+    if (text === 'cross' || text.indexOf('cross_') === 0 || text.indexOf('cross_v') === 0
+      || text.indexOf('kuafu') === 0 || text === '跨服') return 'cross';
+    if (text === 'guild' || text.indexOf('guild_') === 0 || text.indexOf('gonghui') === 0
+      || text.indexOf('union_') === 0 || text === '公会') return 'guild';
+    if (text === 'world' || text.indexOf('world_') === 0 || text.indexOf('shijie') === 0
+      || text === '世界') return 'world';
+    return '';
+  }
+
+  /** 从聊天消息/通知对象的字符串字段里找世界/跨服/公会频道标识。 */
+  function redKindFromObject(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    try {
+      const keys = Object.keys(obj);
+      for (let i = 0; i < keys.length && i < 40; i += 1) {
+        const value = obj[keys[i]];
+        if (typeof value === 'string') {
+          const kind = redChannelKind(value);
+          if (kind) return kind;
+        }
+      }
+    } catch (_) { /* ignore */ }
     return '';
   }
 
@@ -899,10 +933,20 @@ RUNTIME_JS = r"""
     try {
       const fields = (state.ctx && state.ctx.redCfg && state.ctx.redCfg.fields) || {};
       let kind = '';
-      if (fields.channel && info) kind = redChannelKind(info[fields.channel]);
-      if (!kind && info) {
+      if (fields.channel && info) {
+        const raw = info[fields.channel];
+        // 红包详情里的频道字段在当前版本是数字（1=公会 2=跨服），不能直接当名字用
+        if (typeof raw === 'string') kind = redChannelKind(raw);
+      }
+      if (info) {
         const id = packetId(info);
-        if (id) kind = redChannelKind(state.red.chanOf && state.red.chanOf[id]);
+        if (!kind && id) kind = redChannelKind(state.red.chanOf && state.red.chanOf[id]);
+        if (!kind && id) {
+          const low = String(id).toLowerCase();
+          if (low.indexOf('guild') >= 0) kind = 'guild';
+          else if (low.indexOf('group') >= 0 || low.indexOf('cross') >= 0) kind = 'cross';
+          else if (low.indexOf('world') >= 0) kind = 'world';
+        }
       }
       return kind;
     } catch (_) { return ''; }
@@ -954,6 +998,7 @@ RUNTIME_JS = r"""
         state.red.seen[id] = -1;
         state.red.failed += 1;
         delete retry[id];
+        state.red.failReason = '';
         state.red.reason = '这个红包连续被限流，已跳过，继续抢新红包';
         return false;
       }
@@ -1138,7 +1183,7 @@ RUNTIME_JS = r"""
     }, Math.max(0, Number(ms) || 0));
   }
 
-  /** 首个包立即发，后续包每次随机 10~50ms 间隔逐个发；303005 仅短暂让路。 */
+  /** 首个包立即发，后续包按所选区间随机间隔逐个发；303005 仅短暂让路。 */
   function pumpClaims() {
     if (!state.red.enabled) return;
     const queue = state.red.queue || (state.red.queue = []);
@@ -1157,8 +1202,8 @@ RUNTIME_JS = r"""
       schedulePump(waitMs);
       return;
     }
-    const gap = CLAIM_GAP_MIN_MS
-      + Math.floor(Math.random() * (CLAIM_GAP_MAX_MS - CLAIM_GAP_MIN_MS + 1));
+    const gapRange = CLAIM_GAP_MODES[state.red.gapMode] || CLAIM_GAP_MODES[CLAIM_GAP_DEFAULT_MODE];
+    const gap = gapRange[0] + Math.floor(Math.random() * (gapRange[1] - gapRange[0] + 1));
     while (queue.length && state.red.pending < CLAIM_MAX_INFLIGHT) {
       const item = queue.shift();
       if (!item || !item.info) continue;
@@ -1699,6 +1744,11 @@ RUNTIME_JS = r"""
               setTimeout(() => { try { tickRed(true); } catch (_) { /* ignore */ } }, 30);
               return;
             }
+            try {
+              const nid = packetId(packet);
+              const nkind = redKindFromObject(notification);
+              if (nid && nkind) state.red.chanOf[nid] = nkind;
+            } catch (_) { /* ignore */ }
             state.red.eventPackets += 1;
             // 新包事件优先：聊天/状态缓存可能还没刷新，等状态再查就已经被抢完了。
             // 用聊天消息自带的发送时间（00879 是 ETHD，毫秒）判断是不是刚发出来的包；
@@ -5875,10 +5925,82 @@ RUNTIME_JS = r"""
       .then(() => { box.busy = false; });
   }
 
+  /** 解锁聊天里的跨服页签（游戏按开服天数锁页签；这里只解除客户端页签锁）。 */
+  function zzUnlockCrossChatTab() {
+    try {
+      const cc = window.cc;
+      if (!cc || !cc.director || typeof cc.director.getScene !== 'function') return 0;
+      const scene = cc.director.getScene();
+      if (!scene) return 0;
+      let popup = null;
+      const stack = [scene];
+      while (stack.length) {
+        const n = stack.pop();
+        if (!n) continue;
+        if (String(n.name) === 'ChatPopupView' && n.activeInHierarchy) { popup = n; break; }
+        const ch = n.children || [];
+        for (let i = 0; i < ch.length; i += 1) stack.push(ch[i]);
+      }
+      if (!popup) return 0;
+      const tabs = [];
+      const st = [popup];
+      while (st.length) {
+        const n = st.pop();
+        if (!n) continue;
+        if (String(n.name) === 'TabPageBtn') tabs.push(n);
+        const ch = n.children || [];
+        for (let i = 0; i < ch.length; i += 1) st.push(ch[i]);
+      }
+      if (!tabs.length) return 0;
+      function hasCrossText(node) {
+        const ss = [node];
+        while (ss.length) {
+          const x = ss.pop();
+          if (!x) continue;
+          const comps = x.components || x._components || [];
+          for (let i = 0; i < comps.length; i += 1) {
+            const c = comps[i];
+            try {
+              if (c && typeof c._string === 'string' && c._string.indexOf('跨服') >= 0) return true;
+              if (c && typeof c.string === 'string' && c.string.indexOf('跨服') >= 0) return true;
+            } catch (_) { /* ignore */ }
+          }
+          const ch = x.children || [];
+          for (let i = 0; i < ch.length; i += 1) ss.push(ch[i]);
+        }
+        return false;
+      }
+      let unlocked = 0;
+      for (let ti = 0; ti < tabs.length; ti += 1) {
+        const tab = tabs[ti];
+        // 文字识别不到时按顺序兜底：第 2 个页签就是跨服
+        if (!hasCrossText(tab) && !(tabs.length >= 2 && ti === 1)) continue;
+        try {
+          const lock = tab.getChildByName && tab.getChildByName('LockIcon');
+          if (lock && lock.active) lock.active = false;
+        } catch (_) { /* ignore */ }
+        const comps = tab.components || tab._components || [];
+        for (let ci = 0; ci < comps.length; ci += 1) {
+          const c = comps[ci];
+          try {
+            if (c && typeof c.HRXE === 'boolean') {
+              if (c.HRXE) unlocked += 1;
+              c.HRXE = false;
+            }
+            if (c && c.MWWS && c.MWWS.active !== undefined) c.MWWS.active = false;
+          } catch (_) { /* ignore */ }
+        }
+      }
+      return unlocked;
+    } catch (_) { return 0; }
+  }
+
   function tick() {
     probe();
     // 红包领取由 RED_TICK_MS 的专用定时器跑；这里只负责跨天清零
     try { rollRedDay(); } catch (_) { /* ignore */ }
+    // 打开聊天面板时自动解锁跨服页签
+    try { zzUnlockCrossChatTab(); } catch (_) { /* ignore */ }
 
     // 地图同理：红包不可用时，打怪重进地图照样能跑。
     try { tickMap(); } catch (cause) {
@@ -6185,6 +6307,15 @@ RUNTIME_JS = r"""
       return { ok: true, message: '已恢复迷雾' };
     }
 
+    if (feature === 'redGap') {
+      const mode = String(value || '');
+      state.red.gapMode = CLAIM_GAP_MODES[mode] ? mode : CLAIM_GAP_DEFAULT_MODE;
+      return {
+        ok: true,
+        message: '红包领取间隔：' + state.red.gapMode + 'ms 随机',
+      };
+    }
+
     if (feature === 'redChannels') {
       const list = Array.isArray(value) ? value : [];
       const sel = { world: false, cross: false, guild: false };
@@ -6447,6 +6578,8 @@ RUNTIME_JS = r"""
       const enabled = !!value;
       state.red.enabled = enabled;
       if (enabled) {
+        state.red.failReason = '';
+        state.red.lastCode = 0;
         try { installRedHooks(); } catch (_) { /* ignore */ }
         rollRedDay();
         state.red.greenSeen = greenBalance();

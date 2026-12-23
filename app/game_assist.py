@@ -35,6 +35,7 @@ _FEATURE_LABEL = {
     "longRange": "实验远程攻击",
     "redPacket": "快速抢红包",
     "redChannels": "红包领取频道",
+    "redGap": "红包领取间隔",
     "damage": "英雄倍伤",
     "vision": "视野修改",
     "cooldown": "技能冷却",
@@ -50,7 +51,7 @@ _COMBAT_KEYS = ("damage", "vision", "cooldown")
 # 以前把 _desired 全量重放，页面每次重载都会再闪一次/再飞一次，
 # 表现就是「人在走，但一直被拽回上一个闪现点」。
 _PERSISTENT_FEATURES = {
-    "mob", "boss", "chest", "fog", "redPacket", "redChannels",
+    "mob", "boss", "chest", "fog", "redPacket", "redChannels", "redGap",
     "revive",
     "damage", "shield", "vision", "cooldown",
 }
