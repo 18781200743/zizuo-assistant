@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-RUNTIME_VERSION = 263
+RUNTIME_VERSION = 266
 """运行时代码版本：改 RUNTIME_JS 的行为时 +1。
 
 页面里的旧运行时不会被自动覆盖（`window.__zzAssist` 已存在就直接复用），
@@ -35,7 +35,7 @@ RUNTIME_VERSION = 263
 
 RUNTIME_JS = r"""
 (() => {
-  const VERSION = 263;
+  const VERSION = 266;
 
   // 同一页里可能还留着旧版本注入的运行时（改了代码但没关窗口），
   // 那套状态机会继续报旧错误，这里先把它停掉再重装。
@@ -75,10 +75,6 @@ RUNTIME_JS = r"""
   // 游戏事件枚举里的稳定常量名（大写常量不会被混淆）。
   const RED_EVENT_ADD = 'ACTIVITY_RED_PACKET_ADD_PACKET';
   const RED_EVENT_OPEN = 'ACTIVITY_RED_PACKET_OPEN_LIST';
-  const RED_RETRY_MAX = 8;         // 同一个包最多试 8 次（首次 + 7 次重试，约 14 秒）
-  const RED_RETRY_BASE_MS = 400;   // 失败退避：400ms 起，指数增长
-  const RED_RETRY_CAP_MS = 3000;   // 单次退避上限
-  const RED_TOOFAST_MAX = 5;       // 同一个包连续 303005 最多重试 5 次，避免死磕已没了的包拖累限流
   const RED_SCAN_MSG = 100;   // 每个频道扫满（游戏每个频道只留 100 条）：
                               // 实测聊天共 3 个频道 —— 世界 world_*、跨服 cross_*、公会 guild_*
   const RED_SEEN_MAX = 600;   // 已处理红包 id 的缓存上限，超出就丢掉已经滚出窗口的旧记录
@@ -179,7 +175,6 @@ RUNTIME_JS = r"""
       chatSig: null, sourcesCache: null, sourcesReady: false,
       // 失败重试：id -> { tries, at }；seen[id] = -2 表示等重试
       retry: Object.create(null),
-      fastTries: Object.create(null),
       // 正在等的领取：id -> finish(ok)。send 包装收到真实响应码后用它结算
       claims: Object.create(null),
       lastCode: 0, lastFailId: '', failReason: '', hookId: '',
@@ -613,7 +608,6 @@ RUNTIME_JS = r"""
       state.red.seen = Object.create(null);
       state.red.claims = Object.create(null);
       state.red.retry = Object.create(null);
-      state.red.fastTries = Object.create(null);
       state.red.credit = Object.create(null);
       state.red.infos = Object.create(null);
       state.red.queue = [];
@@ -960,11 +954,10 @@ RUNTIME_JS = r"""
     return sel.world !== false && sel.cross !== false && sel.guild !== false;
   }
 
-  /** 303005：短暂让路 0.3 秒后继续重抢，不做长时间冷却。 */
+  /** 303005：这个红包不再重试，只短暂让路后继续抢新红包；不显示失败提示。 */
   function noteRedTooFast() {
     state.red.tooFastUntil = now() + CLAIM_TOOFAST_BACKOFF_MS;
-    state.red.failReason = '服务器提示操作太快，0.3 秒后自动重抢';
-    state.red.reason = '服务器提示操作太快，短暂让路后继续重抢';
+    state.red.failReason = '';
   }
 
   /** 从领取方法返回值里取服务器响应码；判断不了返回 null。 */
@@ -981,54 +974,6 @@ RUNTIME_JS = r"""
       } catch (_) { /* ignore */ }
     }
     return null;
-  }
-
-  /**
-   * 领取失败：普通失败按指数退避重试；303005 也重试，但同一个包最多试 5 次。
-   * 返回 true 表示需要重新排队重抢，false 表示已经放弃这个包。
-   */
-  function retryRed(id, minDelay, code) {
-    const retry = state.red.retry || (state.red.retry = Object.create(null));
-    const item = retry[id] || { tries: 0 };
-    if (Number(code) === 303005) {
-      const fast = state.red.fastTries || (state.red.fastTries = Object.create(null));
-      fast[id] = (Number(fast[id]) || 0) + 1;
-      if (fast[id] > RED_TOOFAST_MAX) {
-        delete fast[id];
-        state.red.seen[id] = -1;
-        state.red.failed += 1;
-        delete retry[id];
-        state.red.failReason = '';
-        state.red.reason = '这个红包连续被限流，已跳过，继续抢新红包';
-        return false;
-      }
-      state.red.seen[id] = -2;
-      delete retry[id];
-      return true;
-    }
-    if (state.red.skipRetry && state.red.skipRetry[id]) {
-      // 明确失败的包直接放掉
-      delete state.red.skipRetry[id];
-      state.red.failed += 1;
-      state.red.seen[id] = -1;
-      delete retry[id];
-      return false;
-    }
-    item.tries += 1;
-    state.red.failed += 1;
-    if (item.tries >= RED_RETRY_MAX) {
-      state.red.seen[id] = -1;
-      delete retry[id];
-      return false;
-    }
-    state.red.seen[id] = -2;
-    const delay = Math.min(
-      RED_RETRY_CAP_MS,
-      Math.round(RED_RETRY_BASE_MS * Math.pow(1.8, item.tries - 1))
-    );
-    item.at = now() + Math.max(delay, Number(minDelay) || 0);
-    retry[id] = item;
-    return true;
   }
 
   /** 领取方法的返回值代表成功/失败；null = 判断不了，等 send 包装里的响应码。 */
@@ -1062,7 +1007,6 @@ RUNTIME_JS = r"""
     let settled = false;
     const success = () => {
       delete state.red.retry[id];
-      if (state.red.fastTries) delete state.red.fastTries[id];
       state.red.seen[id] = 1;
       state.red.lastCode = 0;
       state.red.failReason = '';
@@ -1098,17 +1042,13 @@ RUNTIME_JS = r"""
       state.red.pending = Math.max(0, state.red.pending - 1);
       if (ok) {
         success();
-      } else if (Number(code) === 303005) {
-        // 303005 = 操作太快：短暂放慢后重抢，但同一个包最多重试 5 次，避免死磕拖累后续新包
-        if (retryRed(id, 0, 303005) && state.red.enabled) requestClaim(info, false);
-      } else if (terminal) {
-        // 服务器明确返回失败（已领完/已领过/无效）：重试只会白耗限流额度
+      } else {
+        // 同一个红包失败后不再重试：标记已处理，继续等新红包；不显示失败原因
         state.red.seen[id] = -1;
         state.red.failed += 1;
+        state.red.failReason = '';
         delete state.red.retry[id];
         if (state.red.skipRetry) delete state.red.skipRetry[id];
-      } else {
-        retryRed(id, minDelay, code);
       }
       schedulePump(0);
     };
@@ -1143,7 +1083,6 @@ RUNTIME_JS = r"""
       // 兜底：响应码一直没来（没走 send、页面卡住）也别把 pending 卡死
       setTimeout(() => finish(false), CLAIM_TIMEOUT_MS);
     } catch (cause) {
-      state.red.reason = '领取调用失败：' + msgOf(cause);
       finish(false, true);
     }
   }
@@ -1660,11 +1599,9 @@ RUNTIME_JS = r"""
               state.red.lastFailId = claimId;
               if (Number(code) === 303005) {
                 noteRedTooFast();
-                // 操作太快不是最终失败：不冷却，不丢包，按正常间隔继续重抢
                 if (finish) finish(false, false, code, 0);
               } else {
-                state.red.failReason = '领取失败：服务器返回 ' + code;
-                // 服务器明确失败（已领完/已领过/无效）不重试，避免白耗限流额度
+                // 失败不重试、不显示失败原因
                 if (finish) finish(false, true, code);
               }
             } else {
@@ -1672,7 +1609,6 @@ RUNTIME_JS = r"""
               if (finish) finish(true);
             }
           }, () => {
-            state.red.failReason = '领取请求失败（网络）';
             if (state.red.claims[claimId]) state.red.claims[claimId](false);
           });
         }
