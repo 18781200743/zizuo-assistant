@@ -1854,6 +1854,19 @@ class AppUI:
             refresh, textvariable=self.assist_gold_var, foreground="#fbbf24"
         ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
 
+        # 经验记录：和刷金无关，只要辅助连着就一直累计
+        exp_row = ttk.Frame(refresh)
+        exp_row.grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
+        self.assist_exp_var = tk.StringVar(
+            value="经验：本次 +0% · 升级 0 次 · 效率 --（至少 10 秒）"
+        )
+        ttk.Label(
+            exp_row, textvariable=self.assist_exp_var, foreground="#0f766e",
+        ).pack(side=tk.LEFT)
+        ttk.Button(exp_row, text="重置", width=6, command=self.reset_exp_record).pack(
+            side=tk.LEFT, padx=(8, 0)
+        )
+
         # ---------- 红包 ----------
         free = ttk.LabelFrame(parent, text="红包", padding=6)
         free.columnconfigure(4, weight=1)
@@ -1865,43 +1878,23 @@ class AppUI:
         self.assist_red_btn.grid(row=0, column=3, padx=(6, 4))
         self.assist_red_status = tk.StringVar(value="尚未开启")
 
-        # 两套实现二选一：本家（精确统计）/ 百氪风格（简化统计）
-        ttk.Label(free, text="实现").grid(row=1, column=0, sticky=tk.W, pady=(6, 0))
-        red_mode = str(assist.get("red_packet_mode") or "zz").strip().lower()
-        self.assist_red_mode_var = tk.StringVar(
-            value="百氪风格" if red_mode == "bk" else "本家（精确）"
-        )
-        self.assist_red_mode_box = ttk.Combobox(
-            free,
-            textvariable=self.assist_red_mode_var,
-            state="readonly",
-            width=12,
-            values=("本家（精确）", "百氪风格"),
-        )
-        self.assist_red_mode_box.grid(
-            row=1, column=1, columnspan=2, sticky=tk.W, padx=6, pady=(6, 0)
-        )
-        self.assist_red_mode_box.bind(
-            "<<ComboboxSelected>>", lambda _e: self._on_red_mode_change()
-        )
-        ttk.Label(
-            free, text="切换立即生效", foreground="#9fb0c9",
-        ).grid(row=1, column=3, columnspan=2, sticky=tk.W, pady=(6, 0))
-
-        ttk.Label(free, text="红包兜底(本家)").grid(row=2, column=0, sticky=tk.W, pady=(6, 0))
-        self.assist_red_ms_var = tk.StringVar(value=str(assist.get("red_interval_ms", 20)))
-        ttk.Entry(
-            free, textvariable=self.assist_red_ms_var, width=6, justify="center",
-        ).grid(row=2, column=1, sticky=tk.W, padx=6, pady=(6, 0))
-        ttk.Label(
-            free, text="毫秒", foreground="#9fb0c9",
-        ).grid(row=2, column=2, columnspan=3, sticky=tk.W, pady=(6, 0))
+        ch_row = ttk.Frame(free)
+        ch_row.grid(row=1, column=0, columnspan=5, sticky=tk.W, pady=(6, 0))
+        ttk.Label(ch_row, text="领取频道").pack(side=tk.LEFT)
+        red_channels = set(assist.get("red_channels") or ("world", "cross", "guild"))
+        self.assist_red_ch_vars: Dict[str, tk.BooleanVar] = {}
+        for key, text in (("world", "世界"), ("cross", "跨服"), ("guild", "公会")):
+            var = tk.BooleanVar(value=key in red_channels)
+            self.assist_red_ch_vars[key] = var
+            ttk.Checkbutton(
+                ch_row, text=text, variable=var, command=self._on_red_channels_change,
+            ).pack(side=tk.LEFT, padx=(8, 0))
 
         # 状态单独占一行，避免和按钮挤在一起被截断
         ttk.Label(
             free, textvariable=self.assist_red_status, foreground="#9fb0c9",
             wraplength=430, justify=tk.LEFT,
-        ).grid(row=3, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
+        ).grid(row=2, column=0, columnspan=5, sticky=tk.W, pady=(4, 0))
 
         # ---------- 快速复活 ----------
         revive = ttk.LabelFrame(parent, text="快速复活", padding=6)
@@ -4713,20 +4706,47 @@ class AppUI:
                 )))))
             except (ValueError, AttributeError, TypeError):
                 pass
-        red_ms_var = getattr(self, "assist_red_ms_var", None)
-        if red_ms_var is not None:
-            try:
-                assist["red_interval_ms"] = max(5, min(50, int(red_ms_var.get().strip() or "20")))
-            except (ValueError, AttributeError):
-                pass
-        red_mode_var = getattr(self, "assist_red_mode_var", None)
-        if red_mode_var is not None:
-            assist["red_packet_mode"] = (
-                "bk" if str(red_mode_var.get()).strip() == "百氪风格" else "zz"
-            )
+        ch_vars = getattr(self, "assist_red_ch_vars", None)
+        if isinstance(ch_vars, dict):
+            picked = []
+            for key in ("world", "cross", "guild"):
+                var = ch_vars.get(key)
+                try:
+                    if var is not None and bool(var.get()):
+                        picked.append(key)
+                except Exception:  # noqa: BLE001
+                    pass
+            assist["red_channels"] = picked
         assist["revive_mode"] = "tp"
         assist["revive_delay"] = 0
         self.config["assist"] = assist
+
+    def _red_channel_values(self) -> List[str]:
+        ch_vars = getattr(self, "assist_red_ch_vars", None) or {}
+        out: List[str] = []
+        for key in ("world", "cross", "guild"):
+            var = ch_vars.get(key)
+            try:
+                if var is not None and bool(var.get()):
+                    out.append(key)
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
+    def _on_red_channels_change(self) -> None:
+        channels = self._red_channel_values()
+        try:
+            assist_cfg = normalize_assist(self.config.get("assist"))
+            assist_cfg["red_channels"] = channels
+            self.config["assist"] = assist_cfg
+            self._save_config_async()
+        except Exception:  # noqa: BLE001
+            pass
+        if self.assist.running:
+            try:
+                self.assist.set_feature("redChannels", channels)
+            except Exception:  # noqa: BLE001
+                pass
 
     def start_assist(self) -> None:
         self._read_assist_into_config()
@@ -4734,15 +4754,10 @@ class AppUI:
         if not self.assist.running:
             self.assist.start()
             self.append_log("游戏辅助已自动连接：打开游戏窗口后会自己注入运行时")
-        # 把当前选择的红包实现先下发给页面；页面重载后 _reapply 也会补发
         try:
             cfg = normalize_assist(self.config.get("assist"))
-            red_ms = max(5, min(50, int(cfg.get("red_interval_ms") or 20)))
-            self.assist.set_feature("redConfig", {
-                "tickMs": red_ms,
-                "gapMs": 0,
-                "mode": cfg.get("red_packet_mode") or "zz",
-            })
+            channels = list(cfg.get("red_channels") or ("world", "cross", "guild"))
+            self.assist.set_feature("redChannels", channels)
         except Exception:  # noqa: BLE001
             pass
         self._restore_assist_features()
@@ -4979,36 +4994,6 @@ class AppUI:
             pass
         self.append_log("已发送：%s迷雾" % ("解锁" if enabled else "恢复"))
 
-    def _red_mode_code(self) -> str:
-        """界面显示名 → 运行时模式：bk=百氪风格，zz=本家。"""
-        try:
-            label = str(self.assist_red_mode_var.get()).strip()
-        except Exception:  # noqa: BLE001
-            label = ""
-        return "bk" if label == "百氪风格" else "zz"
-
-    def _on_red_mode_change(self) -> None:
-        """切换红包实现：先存配置；如果红包正开着，立刻让页面重新挂载。"""
-        mode = self._red_mode_code()
-        label = "百氪风格" if mode == "bk" else "本家（精确）"
-        try:
-            assist_cfg = normalize_assist(self.config.get("assist"))
-            assist_cfg["red_packet_mode"] = mode
-            self.config["assist"] = assist_cfg
-            self._save_config_async()
-        except Exception:  # noqa: BLE001
-            pass
-        enabled = bool(((self.assist.state or {}).get("redPacket") or {}).get("enabled"))
-        if enabled:
-            try:
-                red_ms = max(5, min(50, int(self.assist_red_ms_var.get().strip() or "20")))
-            except (ValueError, AttributeError):
-                red_ms = 20
-            self.assist.set_feature("redConfig", {"tickMs": red_ms, "gapMs": 0, "mode": mode})
-            self.append_log(f"红包实现已切换为：{label}（正在重新挂载）")
-        else:
-            self.append_log(f"红包实现已设为：{label}（下次开启生效）")
-
     def toggle_assist(self, feature: str) -> None:
         if not self.assist.running:
             self.start_assist()
@@ -5094,35 +5079,12 @@ class AppUI:
             self.append_log(f"已发送：{'开启' if enabled else '关闭'}自动领奖")
             return
 
-        if feature == "redPacket":
-            try:
-                red_ms = max(5, min(50, int(self.assist_red_ms_var.get().strip() or "20")))
-            except (ValueError, AttributeError):
-                messagebox.showerror("参数错误", "红包间隔需要是 5-50 的整数毫秒")
-                return
-            red_mode = self._red_mode_code()
-            self.assist.set_feature("redConfig", {
-                "tickMs": red_ms,
-                "gapMs": 0,
-                "mode": red_mode,
-            })
-            try:
-                assist_cfg = normalize_assist(self.config.get("assist"))
-                assist_cfg["red_interval_ms"] = red_ms
-                assist_cfg["red_packet_mode"] = red_mode
-                self.config["assist"] = assist_cfg
-                self._save_config_async()
-            except Exception:  # noqa: BLE001
-                pass
         enabled = bool((state.get(feature) or {}).get("enabled"))
         self.assist.set_feature(feature, not enabled)
         label = {"redPacket": "快速抢红包"}.get(feature, feature)
         if feature == "redPacket":
-            mode_label = "百氪风格" if red_mode == "bk" else "本家"
             self.assist_red_btn.configure(text="关闭" if not enabled else "开启")
-            self.assist_red_status.set(
-                ("正在开启（%s，%dms）…" % (mode_label, red_ms)) if not enabled else "正在关闭…"
-            )
+            self.assist_red_status.set("正在开启…" if not enabled else "正在关闭…")
         self.append_log(f"已发送：{'关闭' if enabled else '开启'}{label}")
 
     def toggle_long_range(self) -> None:
@@ -6726,12 +6688,70 @@ class AppUI:
         if cap_on and hour_gold >= cap:
             self._enter_fast_rest(cap)
 
+    def _track_exp(self, state: Dict[str, Any]) -> None:
+        """经验记录：累计 HUD 经验条涨幅、升级次数、每小时效率。
+
+        不依赖极速快乐 - 只要辅助连着、能读到经验条就一直统计。
+        """
+        exp = state.get("exp") or {}
+        try:
+            fill = float(exp.get("fill"))
+        except (TypeError, ValueError):
+            return
+        if not 0 <= fill <= 1:
+            return
+        now = time.monotonic()
+        if getattr(self, "_exp_last", None) is None:
+            self._exp_last = fill
+            self._exp_started = now
+            self._exp_earned = 0.0
+            self._exp_levelups = 0
+        elif fill >= self._exp_last:
+            self._exp_earned = float(getattr(self, "_exp_earned", 0.0)) + (fill - self._exp_last)
+            self._exp_last = fill
+        else:
+            # 经验条倒退 = 升级了：补满上一级再加当前进度
+            self._exp_earned = (
+                float(getattr(self, "_exp_earned", 0.0)) + (1.0 - self._exp_last) + fill
+            )
+            self._exp_levelups = int(getattr(self, "_exp_levelups", 0)) + 1
+            self._exp_last = fill
+        elapsed = max(0.0, now - float(getattr(self, "_exp_started", now) or now))
+        earned = float(getattr(self, "_exp_earned", 0.0))
+        levels = int(getattr(self, "_exp_levelups", 0))
+        rate_text = (
+            "约 %.1f%%/小时" % (earned * 3600.0 / elapsed * 100.0)
+            if elapsed >= 10 else "--（至少 10 秒）"
+        )
+        try:
+            self.assist_exp_var.set(
+                "经验：本次 +%.1f%% · 升级 %d 次 · 效率 %s"
+                % (earned * 100.0, levels, rate_text)
+            )
+        except tk.TclError:
+            pass
+
+    def reset_exp_record(self) -> None:
+        """清零经验记录，下一帧快照重新开始计时。"""
+        self._exp_last = None
+        self._exp_earned = 0.0
+        self._exp_levelups = 0
+        self._exp_started = time.monotonic()
+        try:
+            self.assist_exp_var.set("经验：本次 +0% · 升级 0 次 · 效率 --（至少 10 秒）")
+        except tk.TclError:
+            pass
+
     def _update_assist_labels(self) -> None:
         state = self.assist.state or {}
         if not state:
             self.assist_message_var.set("辅助已自动连接，等待游戏窗口（点上方「打开游戏窗口」即可）")
             return
         gap = bool(state.get("missingMapping")) and not state.get("ready")
+        try:
+            self._track_exp(state)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             if state.get("ready"):
                 red = (state.get("redPacket") or {})
@@ -6865,12 +6885,7 @@ class AppUI:
             self.assist_fog_status.set(str(fog.get("reason") or ""))
 
         green, green_gem, gold = self.assist.display_stats()
-        red_mode = str((red or {}).get("mode") or "zz")
-        if red_mode == "bk":
-            # 百氪风格：用「本日领取次数 / 本日增加钻石」两栏
-            self.assist_green_var.set(f"本日领取 {green} 次 · 钻石 +{green_gem}")
-        else:
-            self.assist_green_var.set(f"已领 {green} 个红包 · {green_gem} 绿钻")
+        self.assist_green_var.set(f"已领 {green} 个红包 · {green_gem} 绿钻")
         build = str(state.get("build") or "")
         self.assist_gold_var.set("BOSS 金币 " + str(gold))
 
@@ -7199,7 +7214,7 @@ class AppUI:
         webbrowser.open(url)
         self.append_log(f"已用系统浏览器打开: {url}")
 
-    def _read_form_into_config(self) -> bool:
+    def _read_form_into_config(self, silent: bool = False) -> bool:
         try:
             self.config["target_window_title"] = self.window_var.get().strip()
             self.config["match_threshold"] = float(self.threshold_var.get().strip())
@@ -7219,7 +7234,8 @@ class AppUI:
             if not self.config.get("game_url"):
                 self.config["game_url"] = DEFAULT_GAME_URL
         except ValueError:
-            messagebox.showerror("参数错误", "阈值、间隔或宽高格式不对")
+            if not silent:
+                messagebox.showerror("参数错误", "阈值、间隔或宽高格式不对")
             return False
         self._read_assist_into_config()
         return True
@@ -7679,57 +7695,134 @@ class AppUI:
         self.append_log(f"热键: {hotkey.upper()} 停止（含抽卡）")
         self.append_log(f"抽卡结果: {saves_dir() / 'gacha_result.json'}")
 
-    def on_close(self) -> None:
-        log_event("ui", "助手窗口关闭")
-        self._disable_click_teleport()
+    def _finish_close(self, cleanup_done: threading.Event, deadline: float) -> None:
+        """后台清理完成或到超时后销毁窗口并释放实例锁。"""
+        if not cleanup_done.is_set() and time.monotonic() < deadline:
+            try:
+                self.root.after(50, lambda: self._finish_close(cleanup_done, deadline))
+                return
+            except tk.TclError:
+                pass
         try:
-            save_config(self.config)  # 退出时同步落盘一次，保证最后的改动不丢
+            release_instance_lock(current_instance(), self._instance_lock)
         except Exception:  # noqa: BLE001
             pass
+        self._instance_lock = None
         try:
-            if self._cmd_recorder.recording:
-                self._cmd_recorder.stop()
-            self.instruction_runner.stop()
-            if getattr(self, "_plank_running", False):
-                self._stop_plank(quiet=True)
-            if getattr(self, "_treasure_stop", None) is not None:
-                self._treasure_stop.set()
-            if getattr(self, "_treasure_runner", None) is not None:
-                self._treasure_runner.stop()
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def on_close(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        self._closing = True
+        log_event("ui", "助手窗口关闭")
+        # 先把窗口隐藏掉，点 X 立即有反应。
+        # CDP/websocket 停止操作最坏会各卡几秒，不能放在 Tk UI 线程里同步做。
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
+        try:
             if not getattr(self, "_cmd_preset_loaded", False):
                 self._save_current_slot_into_memory()
             self._persist_slots()
         except Exception:  # noqa: BLE001
             pass
         try:
-            self.stop_gacha_cdp()
-            self._gacha_cdp().close()
+            self._read_form_into_config(silent=True)
         except Exception:  # noqa: BLE001
             pass
         try:
-            self.assist.stop()
+            save_config(self.config)  # 退出时同步落盘一次，保证最后的改动不丢
         except Exception:  # noqa: BLE001
             pass
-        if self._game_proc is not None and self._game_proc.poll() is None:
+        need_click_tp_off = False
+        try:
+            var = getattr(self, "assist_click_tp_var", None)
+            need_click_tp_off = bool(var is not None and var.get())
+        except Exception:  # noqa: BLE001
+            pass
+
+        cleanup_done = threading.Event()
+
+        def cleanup() -> None:
             try:
-                self._game_proc.terminate()
-            except Exception:  # noqa: BLE001
-                pass
+                recorder = getattr(self, "_cmd_recorder", None)
+                if recorder is not None and recorder.recording:
+                    try:
+                        recorder.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                runner = getattr(self, "instruction_runner", None)
+                if runner is not None and getattr(runner, "running", False):
+                    try:
+                        runner.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if getattr(self, "_plank_running", False):
+                    try:
+                        bridge = getattr(self.assist, "bridge", None)
+                        if bridge is not None:
+                            bridge.eval_js(
+                                "(window.__zzAssist&&window.__zzAssist.autoJumpStop"
+                                "&&window.__zzAssist.autoJumpStop(),'ok')"
+                            )
+                    except Exception:  # noqa: BLE001
+                        pass
+                treasure_stop = getattr(self, "_treasure_stop", None)
+                if treasure_stop is not None:
+                    try:
+                        treasure_stop.set()
+                    except Exception:  # noqa: BLE001
+                        pass
+                treasure_runner = getattr(self, "_treasure_runner", None)
+                if treasure_runner is not None:
+                    try:
+                        treasure_runner.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if need_click_tp_off:
+                    try:
+                        self.assist.click_teleport(False)
+                    except Exception:  # noqa: BLE001
+                        pass
+                gacha = getattr(self, "_gacha_cdp_obj", None)
+                if gacha is not None:
+                    try:
+                        if getattr(self, "_gacha_running", False):
+                            gacha.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        gacha.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    self.assist.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                proc = getattr(self, "_game_proc", None)
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:  # noqa: BLE001
+                        pass
+            finally:
+                try:
+                    keyboard.unhook_all_hotkeys()
+                except Exception:  # noqa: BLE001
+                    pass
+                cleanup_done.set()
+
+        threading.Thread(target=cleanup, daemon=True, name="ui-close-cleanup").start()
+        # 隐藏后最多等 1.5 秒让 stopAll 发出去，超时直接销毁窗口退出
+        deadline = time.monotonic() + 1.5
         try:
-            if self._read_form_into_config():
-                self._save_config_async()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            keyboard.unhook_all_hotkeys()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            release_instance_lock(current_instance(), self._instance_lock)
-        except Exception:  # noqa: BLE001
-            pass
-        self._instance_lock = None
-        self.root.destroy()
+            self.root.after(50, lambda: self._finish_close(cleanup_done, deadline))
+        except tk.TclError:
+            self._finish_close(cleanup_done, deadline)
 
     @staticmethod
     def _guild_power_text(value: Any) -> str:

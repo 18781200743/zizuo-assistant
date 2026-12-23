@@ -2414,43 +2414,40 @@
       if (backToGame()) return;
       showPage("pageHome");
     };
-    var redMsEl = $("redMs");
-    if (redMsEl) {
-      try {
-        var savedRedMs = parseInt(localStorage.getItem("zz_red_ms") || "20", 10);
-        redMsEl.value = String(Math.max(5, Math.min(50, savedRedMs || 20)));
-      } catch (e) { /* ignore */ }
+    var RED_CH_KEY = "zz_red_channels";
+    var RED_CH_BOXES = [["redChWorld", "world"], ["redChCross", "cross"], ["redChGuild", "guild"]];
+    function currentRedChannels() {
+      var out = [];
+      for (var i = 0; i < RED_CH_BOXES.length; i += 1) {
+        var el = $(RED_CH_BOXES[i][0]);
+        if (el && el.checked) out.push(RED_CH_BOXES[i][1]);
+      }
+      return out;
     }
-    var redModeEl = $("redMode");
-    if (redModeEl) {
-      try {
-        var savedRedMode = localStorage.getItem("zz_red_mode") || "zz";
-        redModeEl.value = savedRedMode === "bk" ? "bk" : "zz";
-      } catch (e) { redModeEl.value = "zz"; }
+    function saveRedChannels() {
+      try { localStorage.setItem(RED_CH_KEY, JSON.stringify(currentRedChannels())); } catch (e) { /* ignore */ }
     }
-    function currentRedMode() {
-      var el = $("redMode");
-      return el && String(el.value) === "bk" ? "bk" : "zz";
+    try {
+      var savedRedCh = JSON.parse(localStorage.getItem(RED_CH_KEY) || "null");
+      if (Array.isArray(savedRedCh)) {
+        for (var ci = 0; ci < RED_CH_BOXES.length; ci += 1) {
+          var cel = $(RED_CH_BOXES[ci][0]);
+          if (cel) cel.checked = savedRedCh.indexOf(RED_CH_BOXES[ci][1]) >= 0;
+        }
+      }
+    } catch (e) { /* ignore */ }
+    for (var cj = 0; cj < RED_CH_BOXES.length; cj += 1) {
+      (function (id) {
+        var el = $(id);
+        if (el) el.onchange = function () {
+          saveRedChannels();
+          send("redChannels", currentRedChannels());
+        };
+      })(RED_CH_BOXES[cj][0]);
     }
-    function applyRedMode() {
-      var el = $("redMs");
-      var ms = 20;
-      try { ms = parseInt(el && el.value, 10) || 20; } catch (e) { ms = 20; }
-      ms = Math.max(5, Math.min(50, ms));
-      var mode = currentRedMode();
-      try { localStorage.setItem("zz_red_mode", mode); } catch (e) { /* ignore */ }
-      send("redConfig", { tickMs: ms, gapMs: 0, mode: mode });
-    }
-    if (redModeEl) redModeEl.onchange = applyRedMode;
     $("fRed").onclick = function () {
       withAccess("地图 / 红包", function () {
-        var el = $("redMs");
-        var ms = 20;
-        try { ms = parseInt(el && el.value, 10) || 20; } catch (e) { ms = 20; }
-        ms = Math.max(5, Math.min(50, ms));
-        if (el) el.value = String(ms);
-        try { localStorage.setItem("zz_red_ms", String(ms)); } catch (e) { /* ignore */ }
-        send("redConfig", { tickMs: ms, gapMs: 0, mode: currentRedMode() });
+        send("redChannels", currentRedChannels());
         toggle("redPacket");
       });
     };

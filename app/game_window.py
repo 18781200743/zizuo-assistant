@@ -563,19 +563,14 @@ def _run_window(
             pass
 
     def _on_closing(*_args):
-        page_url = ""
+        # closing 事件由 pywebview 在 UI 线程里同步执行；这里千万不要调用
+        # window.evaluate_js（它要 Invoke 回 UI 线程并等回调），否则会死锁，
+        # 点标题栏的关闭按钮就会「没反应」。只记录不阻塞的信息。
         try:
-            page_url = window.evaluate_js(
-                "(function(){try{return location.href+' | close_blocked='+"
-                "(localStorage.getItem('zz_close_blocked')||'');}catch(e){return '';}})()"
-            )
+            page_url = window.get_current_url() or ""
         except Exception:  # noqa: BLE001
-            pass
-        stack = "".join(traceback.format_stack(limit=8))
-        log_event(
-            "game_window",
-            f"closing 事件 title={window_title()} url={page_url}\n{stack}",
-        )
+            page_url = ""
+        log_event("game_window", f"closing 事件 title={window_title()} url={page_url}")
 
     def _on_closed(*_args):
         log_event("game_window", f"closed 事件 title={window_title()}")

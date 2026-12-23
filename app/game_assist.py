@@ -34,7 +34,7 @@ _FEATURE_LABEL = {
     "fog": "解锁迷雾",
     "longRange": "实验远程攻击",
     "redPacket": "快速抢红包",
-    "redConfig": "红包实现",
+    "redChannels": "红包领取频道",
     "damage": "英雄倍伤",
     "vision": "视野修改",
     "cooldown": "技能冷却",
@@ -50,7 +50,7 @@ _COMBAT_KEYS = ("damage", "vision", "cooldown")
 # 以前把 _desired 全量重放，页面每次重载都会再闪一次/再飞一次，
 # 表现就是「人在走，但一直被拽回上一个闪现点」。
 _PERSISTENT_FEATURES = {
-    "mob", "boss", "chest", "fog", "redPacket", "redConfig",
+    "mob", "boss", "chest", "fog", "redPacket", "redChannels",
     "revive",
     "damage", "shield", "vision", "cooldown",
 }
@@ -422,9 +422,6 @@ class GameAssist:
         self._thread: Optional[threading.Thread] = None
         self._red_thread: Optional[threading.Thread] = None
         self._red_fast = False
-        self._red_fast_ms = 20
-        # 当前使用的红包实现：zz=本家 / bk=百氪风格。由界面通过 redConfig 下发。
-        self._red_mode = "zz"
         self._stop = threading.Event()
         self._queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self._desired: Dict[str, Any] = {}
@@ -464,7 +461,7 @@ class GameAssist:
         """红包兜底：用 CDP 直接推进页面里的扫描，绕开浏览器的后台定时器节流。
 
         页面已经挂上游戏事件总线时，红包由事件回调即时领取，这里只做低频兜底；
-        订阅失败时才按界面的 tickMs 高频推进。Runtime.evaluate 不是页面定时器，
+        订阅失败时才按固定 50ms 高频推进。Runtime.evaluate 不是页面定时器，
         切走窗口/最小化也不受浏览器节流影响。
         """
         expr = (
@@ -475,7 +472,7 @@ class GameAssist:
             if self._red_fast and (self.state or {}).get("ready"):
                 try:
                     self.bridge.eval_js(expr)
-                    time.sleep(max(0.02, min(0.2, self._red_fast_ms / 1000.0)))
+                    time.sleep(0.05)
                 except Exception:  # noqa: BLE001
                     # 连接断了：别每 90ms 去重连，歇半秒等主线程把状态改掉
                     time.sleep(0.5)
@@ -513,17 +510,6 @@ class GameAssist:
         """只排队，真正的调用在轮询线程里做，UI 永远不会卡。"""
         if feature == "redPacket":
             self._red_fast = bool(value)
-        elif feature == "redConfig":
-            if isinstance(value, dict):
-                try:
-                    self._red_fast_ms = max(5, min(50, int(value.get("tickMs") or 20)))
-                except (TypeError, ValueError):
-                    pass
-                mode = str(value.get("mode") or "zz").strip().lower()
-                self._red_mode = "bk" if mode == "bk" else "zz"
-                # 百氪风格固定 50ms 轮询；本家才用界面上的兜底间隔
-                if self._red_mode == "bk":
-                    self._red_fast_ms = 50
         elif feature == "stopAll" and value:
             self._red_fast = False
         self._desired[feature] = value
@@ -653,9 +639,7 @@ class GameAssist:
                 except (TypeError, ValueError):
                     return 0
             return _num(red.get("today")), _num(red.get("green")), _num(gold_state.get("today"))
-        # 页面没连上时才用落盘值；两种实现的统计不能混在一起
-        if str(self._stats.get("redMode") or "zz") != self._red_mode:
-            return 0, 0, self._pick_daily("gold", "", 0)
+        # 页面没连上时才用落盘值
         return (
             self._pick_daily("redCount", "", 0),
             self._pick_daily("redGreen", "", 0),
@@ -949,12 +933,7 @@ class GameAssist:
 
         只补「持续开关」；一次性动作（闪现、飞过去、立即复活等）绝不重放。
         """
-        # redConfig 必须先下发：页面重载后先定好 zz/bk，再恢复红包开关
-        items = sorted(
-            list(self._desired.items()),
-            key=lambda kv: 0 if kv[0] == "redConfig" else 1,
-        )
-        for feature, value in items:
+        for feature, value in list(self._desired.items()):
             if feature == "stopAll" or feature not in _PERSISTENT_FEATURES:
                 continue
             self._apply(feature, value)
@@ -987,19 +966,23 @@ class GameAssist:
         except Exception as exc:  # noqa: BLE001
             self._status_log("点确认框失败：%s" % exc)
 
-    def _seed_daily(self) -> None:
-        """把 assist_stats.json 里今天的红包统计灌回页面（页面刷新后数字不会退回 0）。"""
+    def _seed_daily(self, snap: Optional[Dict[str, Any]] = None) -> None:
+        """把 assist_stats.json 里当前账号今天的红包统计灌回页面（页面刷新后数字不会退回 0）。"""
+        source = snap if isinstance(snap, dict) else (self.state or {})
+        red = source.get("redPacket") or {}
+        role = str(red.get("role") or "").strip()
+        stats_role = str(self._stats.get("redRole") or "").strip()
+        # 只灌同一个账号的统计，换号后不把旧号数字带过去
+        if not role or role != stats_role:
+            return
         day = _today_text()
         count = self._stats.get("redCount") or {}
         green = self._stats.get("redGreen") or {}
-        # 落盘统计属于另一种实现时不灌，避免把两套数字混在一起
-        if str(self._stats.get("redMode") or "zz") != self._red_mode:
-            return
         if str(count.get("date") or "") != day and str(green.get("date") or "") != day:
             return
         payload = {
             "date": day,
-            "mode": self._red_mode,
+            "role": role,
             "count": int(count.get("value") or 0) if str(count.get("date") or "") == day else 0,
             "green": int(green.get("value") or 0) if str(green.get("date") or "") == day else 0,
         }
@@ -1014,26 +997,24 @@ class GameAssist:
     def _persist(self, snap: Dict[str, Any]) -> None:
         red = snap.get("redPacket") or {}
         gold = snap.get("gold") or {}
-        mode = str(red.get("mode") or "zz").strip().lower()
-        mode = "bk" if mode == "bk" else "zz"
+        before = json.dumps(self._stats, sort_keys=True)
+        # 换号后统计按新账号重新开始，避免旧号的今日数量/绿钻残留
+        role = str(red.get("role") or "").strip()
+        if role and str(self._stats.get("redRole") or "").strip() != role:
+            self._stats["redRole"] = role
+            self._stats["redCount"] = {"date": _today_text(), "value": 0}
+            self._stats["redGreen"] = {"date": _today_text(), "value": 0}
+            self._last_red_log = None
         try:
             count = max(0, int(red.get("today") or 0))
             green = max(0, int(red.get("green") or 0))
         except (TypeError, ValueError):
             count, green = 0, 0
-        # 切换红包实现时，落盘的今日统计要跟着换一套，不能把两边的数字取最大值
-        if str(self._stats.get("redMode") or "zz") != mode:
-            self._stats["redMode"] = mode
-            self._stats["redCount"] = {"date": _today_text(), "value": 0}
-            self._stats["redGreen"] = {"date": _today_text(), "value": 0}
-        else:
-            self._stats["redMode"] = mode
         # 第一次拿到快照不记日志（避免把页面里已有的数当成本次抢到）；之后只要数变了就记一行
         if self._last_red_log is not None and (count, green) != self._last_red_log:
             if count > self._last_red_log[0] or green > self._last_red_log[1]:
                 self.log(f"抢到红包：今日 {count} 个 · {green} 绿钻")
         self._last_red_log = (count, green)
-        before = json.dumps(self._stats, sort_keys=True)
         # 页面有精确金额时以它为准（允许改小，修正旧版本虚高的余额统计）；红包个数仍只增不减
         green_exact = bool(red.get("greenExactCount"))
         _merge_daily(self._stats, "redCount", str(red.get("date") or ""), red.get("today"))
@@ -1107,9 +1088,8 @@ class GameAssist:
             return
         if installed == "installed":
             self._status_log("辅助：已连上游戏页，运行时注入完成")
-            # 先补发红包实现（zz/bk），再灌当日统计，避免统计灌到错误的模式里
+            # 先补发红包配置
             self._reapply()
-            self._seed_daily()
         try:
             snap = self.bridge.snapshot()
         except Exception as exc:  # noqa: BLE001
@@ -1122,6 +1102,9 @@ class GameAssist:
             return
         self.state = snap
         self._persist(snap)
+        if installed == "installed":
+            # 拿到当前账号的最新快照后再灌当日统计（只灌当前账号）
+            self._seed_daily(snap)
         self._click_confirm_if_needed(snap)
         if snap.get("ready"):
             self._status_log(

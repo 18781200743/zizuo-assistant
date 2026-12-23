@@ -39,10 +39,8 @@ DEFAULT_ASSIST: Dict[str, Any] = {
     # 小怪 / BOSS 死亡后各等多少秒再重进地图
     "mob_seconds": 1,
     "boss_seconds": 3,
-    # 红包扫描间隔（毫秒，5-50）：越小越快，注意风控
-    "red_interval_ms": 20,
-    # 抢红包实现：zz = 本家（精确金额 + 事件/轮询/重试）；bk = 百氪风格（简化统计）
-    "red_packet_mode": "zz",
+    # 红包领取频道（world=世界 / cross=跨服 / guild=公会），默认全选
+    "red_channels": ["world", "cross", "guild"],
     # 极速快乐·快乐刷金 勾选的怪物（默认全选）
     "fast_gold_monsters": FAST_GOLD_MONSTERS.copy(),
     # 极速快乐·每小时金币上限：达到后休息到下一个整点自动继续（0 = 不限）
@@ -199,14 +197,14 @@ def normalize_assist(value: Any) -> Dict[str, Any]:
             elif key == "names":
                 if isinstance(item, dict):
                     data[key] = {str(k): str(v) for k, v in item.items() if isinstance(v, str)}
-            elif key == "red_interval_ms":
-                try:
-                    data[key] = max(5, min(50, int(item)))
-                except (TypeError, ValueError):
-                    continue
-            elif key == "red_packet_mode":
-                text = str(item or "").strip().lower()
-                data[key] = "bk" if text == "bk" else "zz"
+            elif key == "red_channels":
+                if isinstance(item, list):
+                    picked = []
+                    for name in item:
+                        text = str(name or "").strip().lower()
+                        if text in ("world", "cross", "guild") and text not in picked:
+                            picked.append(text)
+                    data[key] = picked
             elif key == "fast_gold_monsters":
                 if isinstance(item, list):
                     picked: List[str] = []
